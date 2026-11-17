@@ -29,6 +29,17 @@ export interface QuadCorners {
 export type OpenCvStatus = 'idle' | 'loading' | 'ready' | 'error';
 export type CamScannerFilterType = 'magic_color' | 'bw' | 'grayscale' | 'original';
 
+export interface ProcessedDocumentResult {
+  originalFile: File;
+  processedFile: File;
+  processedUrl: string;
+  corners: QuadCorners;
+  rotation: number;
+  filter: CamScannerFilterType;
+  width: number;
+  height: number;
+}
+
 declare global {
   interface Window {
     cv?: any;
@@ -96,7 +107,7 @@ class OpenCvService {
 
       // CDN primaria ad alte prestazioni (jsDelivr) con fallback rapido
       const primaryUrl = 'https://cdn.jsdelivr.net/npm/@techstark/opencv-js@4.9.0-release.1/dist/opencv.js';
-      const fallbackUrl = 'https://docs.opencv.org/4.13.0/opencv.js';
+      const fallbackUrl = 'https://docs.opencv.org/4.10.0/opencv.js';
 
       const setupScript = (srcUrl: string, isFallback: boolean = false) => {
         // Rimuovi eventuali script precedenti non riusciti
@@ -112,14 +123,41 @@ class OpenCvService {
         script.src = srcUrl;
 
         let isResolved = false;
+        let attachedThenable = false;
 
         const checkCvReady = () => {
-          if (!isResolved && window.cv && window.cv.Mat) {
+          if (isResolved || !window.cv) return;
+
+          if (window.cv.Mat) {
             isResolved = true;
             clearInterval(pollInterval);
             clearTimeout(timeoutTimer);
             this.notifyStatus('ready');
             resolve(window.cv);
+            return;
+          }
+
+          if (typeof window.cv.then === 'function' && !attachedThenable) {
+            attachedThenable = true;
+            try {
+              window.cv.then(
+                (resolvedCv: any) => {
+                  if (resolvedCv && resolvedCv.Mat) {
+                    window.cv = resolvedCv;
+                  }
+                  if (!isResolved && window.cv && window.cv.Mat) {
+                    isResolved = true;
+                    clearInterval(pollInterval);
+                    clearTimeout(timeoutTimer);
+                    this.notifyStatus('ready');
+                    resolve(window.cv);
+                  }
+                },
+                () => {}
+              );
+            } catch {
+              // Ignora eventuali errori su thenable Emscripten
+            }
           }
         };
 
@@ -133,9 +171,9 @@ class OpenCvService {
 
         const pollInterval = setInterval(() => {
           checkCvReady();
-        }, 80);
+        }, 60);
 
-        // Timeout di sicurezza: se la CDN principale impiega troppo, prova il fallback
+        // Timeout di sicurezza rapido: se la CDN principale impiega troppo, prova il fallback
         const timeoutTimer = setTimeout(() => {
           if (isResolved) return;
           clearInterval(pollInterval);
@@ -145,9 +183,9 @@ class OpenCvService {
           } else {
             console.warn('OpenCV.js load timeout reached. Fallback local vision will be used.');
             this.notifyStatus('error', 'Timeout caricamento OpenCV.js');
-            reject(new Error('OpenCV timeout'));
+            resolve(null);
           }
-        }, isFallback ? 14000 : 9000);
+        }, isFallback ? 4000 : 3500);
 
         script.onload = () => {
           checkCvReady();
@@ -161,7 +199,7 @@ class OpenCvService {
             setupScript(fallbackUrl, true);
           } else {
             this.notifyStatus('error', 'Impossibile caricare OpenCV.js da CDN');
-            reject(new Error('Failed to load opencv.js'));
+            resolve(null);
           }
         };
 
@@ -171,10 +209,97 @@ class OpenCvService {
       setupScript(primaryUrl, false);
     }).catch((err) => {
       this.loadPromise = null;
-      throw err;
+      return null;
     });
 
     return this.loadPromise;
+  }
+
+  /**
+   * Fast JS fallback edge & document detector (<15ms, non-blocking)
+   * Finds the document quad using contrast gradients or high-contrast bounding box
+   */
+  public detectDocumentCornersFallback(
+    canvas: HTMLCanvasElement,
+    targetW?: number,
+    targetH?: number
+  ): QuadCorners {
+    const w = targetW || canvas.width;
+    const h = targetH || canvas.height;
+    const defaultCorners: QuadCorners = {
+      tl: { x: 0.03, y: 0.03 },
+      tr: { x: 0.97, y: 0.03 },
+      br: { x: 0.97, y: 0.97 },
+      bl: { x: 0.03, y: 0.97 },
+    };
+
+    if (!w || !h) return defaultCorners;
+
+    try {
+      const ctx = canvas.getContext('2d', { willReadFrequently: true });
+      if (!ctx) return defaultCorners;
+
+      // Sample a small 120x160 grid to be ultra-fast (under 5ms)
+      const sampleW = 120;
+      const sampleH = Math.round((h / w) * sampleW);
+      const off = document.createElement('canvas');
+      off.width = sampleW;
+      off.height = sampleH;
+      const octx = off.getContext('2d');
+      if (!octx) return defaultCorners;
+
+      octx.drawImage(canvas, 0, 0, sampleW, sampleH);
+      const imgData = octx.getImageData(0, 0, sampleW, sampleH);
+      const d = imgData.data;
+
+      // Find average luminance and threshold
+      let sumLum = 0;
+      const lums = new Uint8Array(sampleW * sampleH);
+      for (let i = 0, j = 0; i < d.length; i += 4, j++) {
+        const lum = Math.round(0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2]);
+        lums[j] = lum;
+        sumLum += lum;
+      }
+      const avgLum = sumLum / (sampleW * sampleH);
+
+      // Check for bright area (paper/document on table/carpet)
+      let minX = sampleW;
+      let maxX = 0;
+      let minY = sampleH;
+      let maxY = 0;
+      let docPixelCount = 0;
+
+      const paperThresh = Math.max(115, avgLum * 1.06);
+      for (let y = 2; y < sampleH - 2; y++) {
+        const rowOff = y * sampleW;
+        for (let x = 2; x < sampleW - 2; x++) {
+          const lum = lums[rowOff + x];
+          if (lum > paperThresh) {
+            docPixelCount++;
+            if (x < minX) minX = x;
+            if (x > maxX) maxX = x;
+            if (y < minY) minY = y;
+            if (y > maxY) maxY = y;
+          }
+        }
+      }
+
+      // If detected area is between 15% and 92% of the frame
+      const areaRatio = ((maxX - minX) * (maxY - minY)) / (sampleW * sampleH);
+      if (docPixelCount > (sampleW * sampleH) * 0.10 && areaRatio >= 0.15 && areaRatio <= 0.95) {
+        const clamp = (v: number) => Math.max(0.015, Math.min(0.985, Number(v.toFixed(3))));
+        return {
+          tl: { x: clamp(minX / sampleW), y: clamp(minY / sampleH) },
+          tr: { x: clamp(maxX / sampleW), y: clamp(minY / sampleH) },
+          br: { x: clamp(maxX / sampleW), y: clamp(maxY / sampleH) },
+          bl: { x: clamp(minX / sampleW), y: clamp(maxY / sampleH) },
+        };
+      }
+    } catch (e) {
+      console.warn('Fallback detector error:', e);
+    }
+
+    return defaultCorners;
   }
 
   /**
@@ -261,18 +386,6 @@ class OpenCvService {
 
     if (!srcW || !srcH) return fullFallback;
 
-    // Assicurati che OpenCV sia caricato
-    try {
-      if (!this.isReady()) {
-        await this.loadOpenCv();
-      }
-    } catch {
-      return fullFallback;
-    }
-
-    const cv = window.cv;
-    if (!cv || !cv.Mat) return fullFallback;
-
     // 1. Ridimensiona a lato lungo ~800px per elaborazione ultra-rapida e accurata
     const maxDim = 800;
     const scale = Math.min(1, maxDim / Math.max(srcW, srcH));
@@ -286,6 +399,24 @@ class OpenCvService {
     if (!ctx) return fullFallback;
 
     ctx.drawImage(source, 0, 0, targetW, targetH);
+
+    // Assicurati che OpenCV sia caricato, ma con timeout brevissimo per non bloccare mai la UI
+    if (!this.isReady()) {
+      try {
+        await Promise.race([
+          this.loadOpenCv(),
+          new Promise((_, reject) => setTimeout(() => reject(new Error('CV wait timeout')), 1000)),
+        ]);
+      } catch {
+        // Fallback istantaneo non bloccante
+        return this.detectDocumentCornersFallback(smallCanvas, targetW, targetH);
+      }
+    }
+
+    const cv = window.cv;
+    if (!cv || !cv.Mat) {
+      return this.detectDocumentCornersFallback(smallCanvas, targetW, targetH);
+    }
 
     // Variabili Mat da liberare in finally
     let src: any = null;
@@ -685,7 +816,7 @@ class OpenCvService {
 
           enhanced = new cv.Mat();
           // Contrasto e luminosità ottimali
-          enhanced.convertTo(enhanced, -1, 1.22, 12);
+          divided.convertTo(enhanced, -1, 1.22, 12);
 
           // Riduzione rumore con Gaussian blur leggero o bilateral
           finalMat = new cv.Mat();
@@ -825,9 +956,9 @@ class OpenCvService {
    * Riconosce se un documento è orientato in orizzontale o verticale analizzando
    * il profilo di varianza orizzontale (le righe di testo creano picchi su righe orizzontali)
    */
-  public async detectOrientation(canvas: HTMLCanvasElement): Promise<number> {
-    const w = canvas.width;
-    const h = canvas.height;
+  public async detectOrientation(source: HTMLCanvasElement | HTMLImageElement): Promise<number> {
+    const w = 'naturalWidth' in source ? source.naturalWidth : source.width;
+    const h = 'naturalHeight' in source ? source.naturalHeight : source.height;
     if (!w || !h) return 0;
 
     // Se le proporzioni sono fortemente verticali (h > w * 1.25), è già verticale
@@ -842,7 +973,7 @@ class OpenCvService {
     const ctx = off.getContext('2d');
     if (!ctx) return 0;
 
-    ctx.drawImage(canvas, 0, 0, sampleW, sampleH);
+    ctx.drawImage(source, 0, 0, sampleW, sampleH);
     const data = ctx.getImageData(0, 0, sampleW, sampleH).data;
 
     // Calcolo varianza orizzontale vs verticale dei gradienti
@@ -884,6 +1015,223 @@ class OpenCvService {
     }
 
     return 0;
+  }
+
+  /**
+   * Helper caricamento immagine asincrono con fallback robusto
+   */
+  public loadImage(file: File): Promise<HTMLImageElement> {
+    return new Promise((resolve, reject) => {
+      const url = URL.createObjectURL(file);
+      const img = new Image();
+      img.crossOrigin = 'anonymous';
+      img.onload = () => {
+        URL.revokeObjectURL(url);
+        resolve(img);
+      };
+      img.onerror = () => {
+        URL.revokeObjectURL(url);
+        const reader = new FileReader();
+        reader.onload = () => {
+          const fallbackImg = new Image();
+          fallbackImg.onload = () => resolve(fallbackImg);
+          fallbackImg.onerror = () => reject(new Error('Impossibile caricare l\'immagine'));
+          fallbackImg.src = reader.result as string;
+        };
+        reader.onerror = () => reject(new Error('Impossibile leggere il file immagine'));
+        reader.readAsDataURL(file);
+      };
+      img.src = url;
+    });
+  }
+
+  /**
+   * Pipeline automatica completa CamScanner:
+   * 1. Ridimensiona a maxLongSide (max 2000px) per restare veloce ed evitare crash RAM su mobile.
+   * 2. Rilevamento orientamento e raddrizzamento.
+   * 3. Rilevamento documento con OpenCV.js (Canny/contorni quadrilatero >=20% area con fallback su tutta l'immagine).
+   * 4. Ritaglio prospettico (warpPerspective).
+   * 5. Pulizia automatica CamScanner con filtro predefinito 'magic_color' (rimozione ombre, sfondo bianco, testo nitido).
+   * 6. Generazione file pulito JPEG con metadati per eventuale ri-ritaglio.
+   */
+  public async processDocumentImage(
+    file: File,
+    options?: {
+      maxLongSide?: number;
+      filter?: CamScannerFilterType;
+      rotationOverride?: number;
+      cornersOverride?: QuadCorners;
+      brightness?: number;
+      contrast?: number;
+    }
+  ): Promise<ProcessedDocumentResult> {
+    const maxLong = options?.maxLongSide || 2000;
+    const filter = options?.filter || 'magic_color';
+    const bVal = options?.brightness ?? 10;
+    const cVal = options?.contrast ?? 25;
+
+    const img = await this.loadImage(file);
+
+    // Determina rotazione: se fornita usa quella, altrimenti rileva automaticamente
+    let rot = options?.rotationOverride;
+    if (typeof rot !== 'number') {
+      try {
+        rot = await this.detectOrientation(img);
+      } catch {
+        rot = 0;
+      }
+    }
+
+    const isSideways = rot === 90 || rot === 270;
+    const rawW = isSideways ? img.naturalHeight : img.naturalWidth;
+    const rawH = isSideways ? img.naturalWidth : img.naturalHeight;
+
+    // Ridimensiona se supera maxLongSide per rimanere veloce e fluido su mobile
+    const scale = Math.min(1, maxLong / Math.max(rawW, rawH));
+    const targetW = Math.max(100, Math.round(rawW * scale));
+    const targetH = Math.max(100, Math.round(rawH * scale));
+
+    const workingCanvas = document.createElement('canvas');
+    workingCanvas.width = targetW;
+    workingCanvas.height = targetH;
+    const ctx = workingCanvas.getContext('2d');
+    if (!ctx) {
+      throw new Error('Impossibile creare canvas 2D');
+    }
+
+    ctx.save();
+    ctx.translate(targetW / 2, targetH / 2);
+    ctx.rotate((rot * Math.PI) / 180);
+    const drawW = isSideways ? targetH : targetW;
+    const drawH = isSideways ? targetW : targetH;
+    ctx.drawImage(img, -drawW / 2, -drawH / 2, drawW, drawH);
+    ctx.restore();
+
+    // Rileva 4 angoli se non forniti manualmente
+    let corners = options?.cornersOverride;
+    if (!corners) {
+      try {
+        corners = await this.detectDocumentCorners(workingCanvas);
+      } catch (e) {
+        console.warn('Fallback contorni documento:', e);
+        corners = {
+          tl: { x: 0.02, y: 0.02 },
+          tr: { x: 0.98, y: 0.02 },
+          br: { x: 0.98, y: 0.98 },
+          bl: { x: 0.02, y: 0.98 },
+        };
+      }
+    }
+
+    // Step 2: Correzione di prospettiva
+    const warped = this.warpPerspective(workingCanvas, corners, maxLong);
+
+    // Step 3: Filtro pulizia CamScanner
+    const cleaned = this.applyFilter(warped, filter, bVal, cVal);
+
+    // Converti in Blob / File JPEG
+    const processedBlob = await new Promise<Blob>((resolve) => {
+      cleaned.toBlob(
+        (blob) => {
+          if (blob) {
+            resolve(blob);
+          } else {
+            const dataUrl = cleaned.toDataURL('image/jpeg', 0.92);
+            const byteString = atob(dataUrl.split(',')[1]);
+            const ab = new ArrayBuffer(byteString.length);
+            const ia = new Uint8Array(ab);
+            for (let i = 0; i < byteString.length; i++) {
+              ia[i] = byteString.charCodeAt(i);
+            }
+            resolve(new Blob([ab], { type: 'image/jpeg' }));
+          }
+        },
+        'image/jpeg',
+        0.92
+      );
+    });
+
+    const processedFile = new File(
+      [processedBlob],
+      `camscanner-${Date.now()}-${file.name.replace(/\.[^/.]+$/, '')}.jpg`,
+      { type: 'image/jpeg' }
+    );
+    const processedUrl = URL.createObjectURL(processedBlob);
+
+    return {
+      originalFile: file,
+      processedFile,
+      processedUrl,
+      corners,
+      rotation: rot,
+      filter,
+      width: cleaned.width,
+      height: cleaned.height,
+    };
+  }
+
+  /**
+   * Elaborazione multipla automatica batch:
+   * Processa sequenzialmente le immagini con resoconto di progresso,
+   * cedendo il controllo all'event loop tra un'immagine e l'altra per non bloccare mai la UI.
+   */
+  public async processDocumentImagesBatch(
+    files: File[],
+    options?: {
+      maxLongSide?: number;
+      filter?: CamScannerFilterType;
+      onProgress?: (current: number, total: number, message: string) => void;
+    }
+  ): Promise<ProcessedDocumentResult[]> {
+    if (!files || files.length === 0) return [];
+
+    // Pre-carica OpenCV.js in background se non ancora pronto
+    this.loadOpenCv().catch(() => {});
+
+    const total = files.length;
+    const results: ProcessedDocumentResult[] = [];
+
+    for (let i = 0; i < total; i++) {
+      if (options?.onProgress) {
+        options.onProgress(
+          i + 1,
+          total,
+          `Elaborazione automatica CamScanner: pagina ${i + 1} di ${total}...`
+        );
+      }
+
+      // Cede il controllo al thread UI del browser per mantenere l'interfaccia reattiva ed evitare blocchi
+      await new Promise((resolve) => setTimeout(resolve, 25));
+
+      try {
+        const res = await this.processDocumentImage(files[i], {
+          maxLongSide: options?.maxLongSide || 2000,
+          filter: options?.filter || 'magic_color',
+        });
+        results.push(res);
+      } catch (err) {
+        console.warn(`Errore elaborazione automatica pagina ${i + 1}:`, err);
+        // Fallback robusto mantenendo l'immagine originale
+        const rawUrl = URL.createObjectURL(files[i]);
+        results.push({
+          originalFile: files[i],
+          processedFile: files[i],
+          processedUrl: rawUrl,
+          corners: {
+            tl: { x: 0.02, y: 0.02 },
+            tr: { x: 0.98, y: 0.02 },
+            br: { x: 0.98, y: 0.98 },
+            bl: { x: 0.02, y: 0.98 },
+          },
+          rotation: 0,
+          filter: 'magic_color',
+          width: 1200,
+          height: 1600,
+        });
+      }
+    }
+
+    return results;
   }
 }
 

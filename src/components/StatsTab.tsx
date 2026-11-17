@@ -22,6 +22,7 @@ import {
   Calendar,
   Camera,
 } from 'lucide-react';
+import { copyTextToClipboard } from '../utils/clipboard';
 import {
   LineChart,
   Line,
@@ -196,13 +197,10 @@ export const StatsTab: React.FC<StatsTabProps> = ({
       `Libri: ${summary.totalBooks} (${summary.completedBooks} completati, ${summary.inProgressBooks} in corso)`,
     ].join('\n');
 
-    try {
-      navigator.clipboard.writeText(text);
+    copyTextToClipboard(text).then(() => {
       setCopiedSummary(true);
       setTimeout(() => setCopiedSummary(false), 2500);
-    } catch {
-      // ignore
-    }
+    });
   };
 
   return (

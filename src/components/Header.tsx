@@ -1,5 +1,5 @@
 import React, { useState, useRef, useEffect } from 'react';
-import { Search, Bell, User as UserIcon, X, Moon, Sun } from 'lucide-react';
+import { Search, Bell, User as UserIcon, X, Moon, Sun, Smartphone } from 'lucide-react';
 import { VoraLogo } from './VoraLogo';
 
 interface HeaderProps {
@@ -9,6 +9,7 @@ interface HeaderProps {
   onOpenProfile?: () => void;
   onOpenNotifications?: () => void;
   onOpenStats?: () => void;
+  onOpenExpoModal?: () => void;
   unreadNotificationsCount?: number;
   isDarkMode?: boolean;
   onToggleDarkMode?: () => void;
@@ -21,6 +22,7 @@ export const Header: React.FC<HeaderProps> = ({
   onOpenProfile,
   onOpenNotifications,
   onOpenStats,
+  onOpenExpoModal,
   unreadNotificationsCount = 0,
   isDarkMode = false,
   onToggleDarkMode,
@@ -128,6 +130,21 @@ export const Header: React.FC<HeaderProps> = ({
                 </span>
               )}
             </button>
+
+            {onOpenExpoModal && (
+              <button
+                onClick={onOpenExpoModal}
+                aria-label="Test su dispositivo reale con Expo Go"
+                title="Test su smartphone (Expo Go / QR Code)"
+                className={`w-9 h-9 rounded-full transition-all flex items-center justify-center active:scale-95 shadow-sm ${
+                  isDarkMode
+                    ? 'bg-transparent border border-white text-[#FFD23F] hover:bg-white/10'
+                    : 'bg-[#FFD23F] text-slate-950 hover:bg-[#FFE47A] shadow-accent-glow font-black'
+                }`}
+              >
+                <Smartphone size={18} className={isDarkMode ? 'text-[#FFD23F]' : 'text-slate-950 stroke-[2.5]'} />
+              </button>
+            )}
 
             <button
               onClick={onOpenProfile}

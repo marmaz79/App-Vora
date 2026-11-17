@@ -313,9 +313,9 @@ export const BookCard: React.FC<BookCardProps> = ({
                     </div>
                     <div className="flex flex-col">
                       <span className="text-sm font-bold text-slate-900 dark:text-white group-hover:text-[#1E8C86] dark:group-hover:text-white">
-                        Leggi libro con voce AI
+                        Leggi libro (Riconoscimento testo & Voce AI)
                       </span>
-                      <span className="text-[11px] text-slate-500 dark:text-white/80">Sintesi vocale naturale e testo grande</span>
+                      <span className="text-[11px] text-slate-500 dark:text-white/80">Riconoscimento caratteri per sintesi vocale e lettura</span>
                     </div>
                   </button>
                 )}

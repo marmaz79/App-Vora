@@ -2,6 +2,7 @@ import { Book } from '../types';
 import { tesseractOcr } from './tesseractOcr';
 import { pdfOcrService } from './pdfOcrService';
 import { audioTranscribeService } from './audioTranscribeService';
+import { pdfStorage } from './pdfStorage';
 
 export const fileParser = {
   // Convert File to Base64 data string
@@ -87,7 +88,20 @@ export const fileParser = {
       }
     }
 
-    const file_type = ext === 'pdf' ? 'pdf' : ext === 'epub' ? 'epub' : 'txt';
+    if (ext === 'pdf') {
+      const pageCount = await pdfStorage.getPdfPageCount(file);
+      const pdfUrl = URL.createObjectURL(file);
+      return {
+        title,
+        file_type: 'pdf',
+        size: file.size,
+        pages: Array.from({ length: Math.max(1, pageCount) }, (_, i) => `Pagina ${i + 1} del documento PDF`),
+        source: 'upload',
+        pdfUrl,
+      };
+    }
+
+    const file_type = ext === 'epub' ? 'epub' : 'txt';
 
     // 1. Prioritize Server-Side Parsing (guarantees 100% cross-browser reliability without CDN/Worker issues)
     try {

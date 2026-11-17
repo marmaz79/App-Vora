@@ -25,12 +25,16 @@ import {
   Bookmark as BookmarkIcon,
   BookmarkCheck,
   Headphones,
+  ScanText,
+  Download,
+  ChevronRight,
 } from 'lucide-react';
 import { Book, TtsSettings, Bookmark } from '../types';
 import { ttsService } from '../services/ttsService';
 import { fileParser } from '../services/fileParser';
 import { storageService } from '../services/storageService';
 import { BookmarksModal } from './BookmarksModal';
+import { AudioExportModal } from './AudioExportModal';
 
 interface ReaderViewProps {
   book: Book;
@@ -40,6 +44,7 @@ interface ReaderViewProps {
   onUpdateContent: (pages: string[]) => void;
   onUpdateSettings?: (settings: TtsSettings) => void;
   onSwitchToPdf?: (book: Book) => void;
+  onTriggerOcr?: (book: Book) => void;
 }
 
 type KindleTheme = 'black-white' | 'dark' | 'white' | 'cream-black' | 'black-yellow' | 'sepia' | 'paperwhite';
@@ -53,6 +58,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
   onUpdateContent,
   onUpdateSettings,
   onSwitchToPdf,
+  onTriggerOcr,
 }) => {
   const [currentPage, setCurrentPage] = useState(book.currentPage || 0);
   const [isPlaying, setIsPlaying] = useState(false);
@@ -93,6 +99,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
   const [showVoiceModal, setShowVoiceModal] = useState(false);
   const [showPasteModal, setShowPasteModal] = useState(false);
   const [showBookmarksModal, setShowBookmarksModal] = useState(false);
+  const [showAudioExportModal, setShowAudioExportModal] = useState(false);
   const [pasteInputText, setPasteInputText] = useState('');
   const [pasteModalNotice, setPasteModalNotice] = useState<string | null>(null);
   const [previewVoiceUri, setPreviewVoiceUri] = useState<string | null>(null);
@@ -957,6 +964,24 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
             </button>
           )}
 
+          {onTriggerOcr && (
+            <button
+              type="button"
+              onClick={() => {
+                ttsService.stop();
+                onTriggerOcr(book);
+              }}
+              className="flex-1 min-w-[62px] sm:min-w-0 sm:flex-none flex flex-col sm:flex-row items-center justify-center gap-1 sm:gap-1.5 py-2 px-2 sm:px-3 rounded-xl border border-zinc-800 hover:border-[#FFD23F]/50 bg-zinc-900 hover:bg-zinc-800 text-white transition-all active:scale-95 group focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#FFD23F] cursor-pointer"
+              aria-label="Riconosci testo con OCR"
+              title="Attiva o riavvia riconoscimento testo OCR"
+            >
+              <ScanText size={17} className="text-[#FFD23F] shrink-0 group-hover:scale-110 transition-transform" />
+              <span className="text-[11px] sm:text-xs font-bold text-white tracking-tight whitespace-nowrap">
+                OCR Testo
+              </span>
+            </button>
+          )}
+
           <button
             type="button"
             onClick={() => setViewMode((prev) => (prev === 'full' ? 'page' : 'full'))}
@@ -1036,6 +1061,19 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
             <Type size={17} className="text-white shrink-0 group-hover:scale-105 transition-transform" />
             <span className="text-[11px] sm:text-xs font-bold text-white tracking-tight whitespace-nowrap">
               Caratteri
+            </span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setShowAudioExportModal(true)}
+            className="flex-1 min-w-[62px] sm:min-w-0 sm:flex-none flex flex-col sm:flex-row items-center justify-center gap-1 sm:gap-1.5 py-2 px-2 sm:px-3 rounded-xl border border-zinc-800 hover:border-[#FFD23F]/60 bg-zinc-900 hover:bg-zinc-800 text-white transition-all active:scale-95 group focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#FFD23F] cursor-pointer"
+            aria-label="Esporta il contenuto del libro in un file audio da salvare nel dispositivo"
+            title="Esporta File Audio (.wav)"
+          >
+            <Download size={17} className="text-[#FFD23F] shrink-0 group-hover:scale-110 transition-transform" />
+            <span className="text-[11px] sm:text-xs font-bold text-white tracking-tight whitespace-nowrap">
+              Esporta Audio
             </span>
           </button>
 
@@ -1232,6 +1270,58 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                   </button>
                 </div>
               </div>
+
+              {/* PDF Original Notice Banner */}
+              {book.file_type === 'pdf' && onSwitchToPdf && (
+                <div className="mb-6 p-4 rounded-2xl bg-zinc-900 border border-zinc-800 text-zinc-100 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3 shadow-md not-prose font-sans">
+                  <div className="flex items-center gap-3">
+                    <div className="w-10 h-10 rounded-xl bg-[#FFD23F]/10 border border-[#FFD23F]/30 flex items-center justify-center text-[#FFD23F] shrink-0">
+                      <FileText size={20} />
+                    </div>
+                    <div>
+                      <p className="text-xs sm:text-sm font-bold text-white">File PDF Originale Conservato</p>
+                      <p className="text-[11px] text-zinc-400">Visualizza con impaginazione, font e grafica originali del PDF</p>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      ttsService.stop();
+                      onSwitchToPdf(book);
+                    }}
+                    className="w-full sm:w-auto px-4 py-2 rounded-xl bg-[#FFD23F] hover:bg-[#ffe066] text-slate-950 font-bold text-xs flex items-center justify-center gap-2 transition-all active:scale-95 shrink-0"
+                  >
+                    <span>Visualizza PDF originale</span>
+                    <ArrowRight size={14} />
+                  </button>
+                </div>
+              )}
+
+              {/* Banner Riconoscimento Testo OCR quando la pagina non ha ancora testo estratto */}
+              {onTriggerOcr && (/^Pagina \d+ del documento/i.test(currentText.trim()) || currentText.includes('Documento PDF scansionato') || currentText.includes('(Nessun testo presente') || currentText.trim().length < 35) && (
+                <div className="mb-6 p-4 rounded-2xl bg-zinc-900 border-2 border-[#FFD23F]/40 text-zinc-100 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3 shadow-lg not-prose font-sans">
+                  <div className="flex items-center gap-3">
+                    <div className="w-10 h-10 rounded-xl bg-[#FFD23F]/15 border border-[#FFD23F]/40 flex items-center justify-center text-[#FFD23F] shrink-0 shadow-accent-glow">
+                      <ScanText size={20} />
+                    </div>
+                    <div>
+                      <p className="text-xs sm:text-sm font-bold text-white">Questa pagina non ha ancora testo riconosciuto</p>
+                      <p className="text-[11px] text-zinc-400">Attiva il riconoscimento OCR per estrarre il testo e ascoltarlo con la voce AI.</p>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      ttsService.stop();
+                      onTriggerOcr(book);
+                    }}
+                    className="w-full sm:w-auto px-4 py-2 rounded-xl bg-[#FFD23F] hover:bg-[#ffe066] text-slate-950 font-black text-xs flex items-center justify-center gap-2 transition-all active:scale-95 shrink-0 cursor-pointer shadow-xs"
+                  >
+                    <ScanText size={15} />
+                    <span>Riconosci Testo (OCR)</span>
+                  </button>
+                </div>
+              )}
 
               {/* Text block with Kindle Immersion Reading indicator */}
               <div
@@ -1569,6 +1659,41 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                   </button>
                 ))}
               </div>
+            </div>
+
+            {/* Opzione: Esportazione in File Audio nel Dispositivo */}
+            <div className="pt-3 border-t border-zinc-800">
+              <div className="flex items-center justify-between mb-2">
+                <label className="text-xs font-bold uppercase text-zinc-400 block">
+                  Esporta in File Audio
+                </label>
+                <span className="text-[10px] font-bold text-[#FFD23F] uppercase tracking-wider">
+                  WAV / Audiolibro
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  setShowDisplayModal(false);
+                  setShowAudioExportModal(true);
+                }}
+                className="w-full p-3.5 rounded-2xl bg-zinc-950 hover:bg-zinc-900 border border-zinc-800 hover:border-[#FFD23F]/60 text-white flex items-center justify-between gap-3 transition-all active:scale-95 group shadow-md cursor-pointer"
+              >
+                <div className="flex items-center gap-3 min-w-0">
+                  <div className="w-10 h-10 rounded-xl bg-[#FFD23F] text-slate-950 flex items-center justify-center shrink-0 shadow-accent-glow">
+                    <Download size={20} className="stroke-[2.5]" />
+                  </div>
+                  <div className="text-left min-w-0">
+                    <p className="text-xs sm:text-sm font-bold text-white group-hover:text-[#FFD23F] transition-colors truncate">
+                      Salva libro come file audio
+                    </p>
+                    <p className="text-[11px] text-zinc-400 truncate">
+                      Scarica pagina o audiolibro completo (.wav)
+                    </p>
+                  </div>
+                </div>
+                <ChevronRight size={18} className="text-zinc-500 group-hover:text-white transition-colors shrink-0" />
+              </button>
             </div>
           </div>
         </div>
@@ -1987,6 +2112,15 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
         onAddBookmark={(pageIdx, note) => handleAddBookmark(pageIdx, note)}
         onRemoveBookmark={(bmId) => handleRemoveBookmark(bmId)}
         onUpdateBookmarkNote={(bmId, note) => handleUpdateBookmarkNote(bmId, note)}
+      />
+
+      {/* ===================== MODAL: ESPORTAZIONE AUDIO LIBRO ===================== */}
+      <AudioExportModal
+        isOpen={showAudioExportModal}
+        onClose={() => setShowAudioExportModal(false)}
+        book={book}
+        currentPage={currentPage}
+        settings={settings}
       />
     </div>
   );

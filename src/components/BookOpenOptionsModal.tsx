@@ -107,7 +107,7 @@ export const BookOpenOptionsModal: React.FC<BookOpenOptionsModalProps> = ({
             </div>
           </button>
 
-          {/* OPTION 2: LEGGI LIBRO */}
+          {/* OPTION 2: LEGGI LIBRO (Attiva riconoscimento testo & Voce AI) */}
           <button
             type="button"
             onClick={() => onOpenReader(book)}
@@ -120,8 +120,8 @@ export const BookOpenOptionsModal: React.FC<BookOpenOptionsModalProps> = ({
               <span className="text-sm sm:text-base font-black text-slate-900 dark:text-white transition-colors">
                 Leggi libro
               </span>
-              <span className="text-[11px] font-bold text-[#EF6C4A] dark:text-white/80">
-                Voce AI & Sintesi
+              <span className="text-[11px] font-bold text-[#D45233] dark:text-[#FFD23F]">
+                Riconosci testo & Voce AI
               </span>
             </div>
           </button>

@@ -22,6 +22,10 @@ import { pdfOcrService } from '../services/pdfOcrService';
 import { audioTranscribeService } from '../services/audioTranscribeService';
 import { GoogleDriveModal } from './GoogleDriveModal';
 import { CamScannerEditor } from './CamScannerEditor';
+import { CamScannerDocumentGrid, ScannedPageItem } from './CamScannerDocumentGrid';
+import { opencvService, QuadCorners, CamScannerFilterType } from '../services/opencvService';
+import { createPdfFromImages } from '../services/pdfGenerator';
+import { pdfStorage } from '../services/pdfStorage';
 
 export type UploadModalMode = 'all' | 'scanned_pdf' | 'audio';
 
@@ -45,7 +49,6 @@ export const UploadModal: React.FC<UploadModalProps> = ({
   const [loading, setLoading] = useState(false);
   const [loadingFileName, setLoadingFileName] = useState<string>('');
   const [isOcrLoading, setIsOcrLoading] = useState<boolean>(false);
-  const [camScannerImage, setCamScannerImage] = useState<File | null>(null);
   const [uploadMode, setUploadMode] = useState<UploadModalMode>(initialMode);
   const [audioLanguage, setAudioLanguage] = useState<string>('ita');
   const [audioFormat, setAudioFormat] = useState<'narrative' | 'dialogue' | 'summary'>('narrative');
@@ -56,6 +59,13 @@ export const UploadModal: React.FC<UploadModalProps> = ({
     message: 'Preparazione documento...',
   });
   const [error, setError] = useState<string | null>(null);
+
+  // Stati per la griglia documento e re-crop CamScanner
+  const [scannedPagesList, setScannedPagesList] = useState<ScannedPageItem[]>([]);
+  const [showDocGrid, setShowDocGrid] = useState<boolean>(false);
+  const [editingPageIndex, setEditingPageIndex] = useState<number | null>(null);
+  const [rawImageForEditing, setRawImageForEditing] = useState<File | null>(null);
+  const [customDocTitle, setCustomDocTitle] = useState<string>('');
 
   const fileInputRef = useRef<HTMLInputElement>(null);
   const scannedPdfInputRef = useRef<HTMLInputElement>(null);
@@ -131,53 +141,51 @@ export const UploadModal: React.FC<UploadModalProps> = ({
       }
     }
 
-    // 1. If an image is uploaded directly, open CamScanner Editor for auto cleanup & perspective crop
+    // 1. If an image is uploaded directly, run automated CamScanner pipeline
     if (imageType) {
-      setLoading(false);
-      setIsOcrLoading(false);
-      setCamScannerImage(file);
+      await handleImageFilesBatch([file]);
       return;
     }
 
-    // 2. If a PDF is uploaded, check if it is a SCANNED PDF (contains images / no digital text)
+    // 2. If a PDF is uploaded, keep the original file without converting to text!
     if (ext === 'pdf') {
       setIsOcrLoading(true);
       setOcrProgress({
-        status: 'inspecting-pdf',
-        progress: 0.08,
-        message: 'Analisi struttura PDF e rilevamento pagine scansionate...',
+        status: 'reading',
+        progress: 0.45,
+        message: 'Salvataggio documento PDF originale...',
       });
 
       try {
-        const inspection = await pdfOcrService.inspectPdf(file);
-        const shouldRunOcr = forceScannedPdf || inspection.isScanned || uploadMode === 'scanned_pdf';
+        const bookId = `pdf-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`;
+        await pdfStorage.savePdfBlob(bookId, file);
+        const pageCount = await pdfStorage.getPdfPageCount(file);
+        const pdfUrl = URL.createObjectURL(file);
 
-        if (shouldRunOcr) {
-          setOcrProgress({
-            status: 'scanned-pdf-detected',
-            progress: 0.15,
-            message: 'Rilevato libro PDF scansionato! Apertura funzione OCR e conversione in testo...',
-          });
+        const newBook: Book = {
+          book_id: bookId,
+          owner_id: 'user-default-1',
+          title: file.name.replace(/\.[^/.]+$/, '').trim() || 'Documento PDF',
+          author: 'Documento PDF Originale',
+          file_type: 'pdf',
+          size: file.size,
+          pages: Array.from({ length: Math.max(1, pageCount) }, (_, i) => `Pagina ${i + 1} del documento PDF`),
+          source: 'upload',
+          created_at: new Date().toISOString(),
+          coverColor: '#FFFFFF',
+          currentPage: 0,
+          pdfUrl,
+        };
 
-          const scanSession = await pdfOcrService.convertScannedPdf(file, {
-            engine: 'ai-vision',
-            language: 'ita',
-            autoOptimizeAi: true,
-            onProgress: (prog) => {
-              setOcrProgress(prog);
-            },
-          });
-
-          // Open the OCR function interface (ScanResultsPage) with the converted text
-          if (onScanResultsReady) {
-            onScanResultsReady(scanSession);
-            onClose();
-            return;
-          }
-        }
-      } catch (ocrErr: any) {
-        console.warn('Errore durante l\'OCR del PDF scansionato:', ocrErr);
-        // Fallback to standard parsing if OCR fails
+        onBookAdded(newBook);
+        onClose();
+        return;
+      } catch (pdfErr: any) {
+        console.error('Errore salvataggio PDF originale:', pdfErr);
+        setError('Impossibile salvare il documento PDF originale. Riprova con un altro file.');
+        setLoading(false);
+        setIsOcrLoading(false);
+        return;
       }
     }
 
@@ -226,19 +234,201 @@ export const UploadModal: React.FC<UploadModalProps> = ({
     }
   };
 
+  // Elaborazione automatica batch per caricamenti multipli o singoli di immagini
+  const handleImageFilesBatch = async (imageFiles: File[]) => {
+    setError(null);
+    setLoading(true);
+    setIsOcrLoading(false);
+    setLoadingFileName(imageFiles[0].name);
+
+    setOcrProgress({
+      status: 'optimizing',
+      progress: 0.1,
+      message: `Elaborazione automatica stile CamScanner di ${imageFiles.length} ${imageFiles.length === 1 ? 'foto' : 'foto'}...`,
+    });
+
+    try {
+      const results = await opencvService.processDocumentImagesBatch(imageFiles, {
+        maxLongSide: 2000,
+        filter: 'magic_color',
+        onProgress: (curr, tot) => {
+          setOcrProgress({
+            status: 'optimizing',
+            progress: curr / tot,
+            message: `Ottimizzazione CamScanner (${curr}/${tot}): rilevamento bordi, correzione prospettiva e Magic Color...`,
+          });
+        },
+      });
+
+      const pages: ScannedPageItem[] = results.map((r, i) => ({
+        file: r.processedFile,
+        url: r.processedUrl,
+        pageNumber: scannedPagesList.length + i + 1,
+        originalFile: r.originalFile,
+        corners: r.corners,
+        rotation: r.rotation,
+        filter: r.filter,
+      }));
+
+      const baseName = imageFiles[0].name.replace(/\.[^/.]+$/, '').trim();
+      const docTitle =
+        customDocTitle ||
+        (imageFiles.length === 1
+          ? baseName || 'Documento Scansionato'
+          : `${baseName || 'Documento Scansionato'} (${imageFiles.length} pag.)`);
+
+      setScannedPagesList((prev) => [...prev, ...pages]);
+      setCustomDocTitle(docTitle);
+      setShowDocGrid(true);
+    } catch (err: any) {
+      console.error('Errore elaborazione immagini in UploadModal:', err);
+      setError('Errore durante l\'elaborazione automatica delle immagini.');
+    } finally {
+      setLoading(false);
+      setLoadingFileName('');
+    }
+  };
+
+  const handleIncomingFiles = async (filesList: FileList | File[]) => {
+    const files = Array.from(filesList);
+    if (files.length === 0) return;
+
+    const imageFiles = files.filter((f) => {
+      const ext = (f.name.split('.').pop() || '').toLowerCase();
+      return (
+        ['png', 'jpg', 'jpeg', 'webp', 'bmp', 'tiff'].includes(ext) ||
+        f.type.startsWith('image/')
+      );
+    });
+
+    if (imageFiles.length > 0) {
+      await handleImageFilesBatch(imageFiles);
+      return;
+    }
+
+    handleFile(files[0], uploadMode === 'scanned_pdf');
+  };
+
+  // Continua: Salva tutte le pagine acquisite come libro PDF nella libreria (senza OCR, solo immagini pulite)
+  const handleFinalizePdfBook = async (
+    pagesToSave: ScannedPageItem[],
+    docTitleOverride?: string
+  ) => {
+    if (!pagesToSave || pagesToSave.length === 0) return;
+
+    setLoading(true);
+    setIsOcrLoading(false);
+    setLoadingFileName(`Libro-PDF-${pagesToSave.length}-pagine.pdf`);
+
+    setOcrProgress({
+      status: 'saving',
+      progress: 0.3,
+      message: `Creazione PDF ottimizzato (${pagesToSave.length} ${pagesToSave.length === 1 ? 'pagina' : 'pagine'})...`,
+    });
+
+    try {
+      // 1. Crea il PDF standard reale dalle sole immagini pulite (senza OCR)
+      const pdfBlob = await createPdfFromImages(
+        pagesToSave.map((p) => ({ blob: p.file }))
+      );
+
+      const now = new Date();
+      const dateStr = now.toLocaleDateString('it-IT');
+      const timeStr = now.toLocaleTimeString('it-IT', { hour: '2-digit', minute: '2-digit' });
+      const title =
+        docTitleOverride?.trim() ||
+        (pagesToSave.length === 1
+          ? `Scansione ${dateStr} ore ${timeStr}`
+          : `Libro PDF (${pagesToSave.length} pag.) ${dateStr}`);
+
+      const uniqueSuffix = Math.random().toString(36).substring(2, 8);
+      const bookId = `upload-pdf-${Date.now()}-${uniqueSuffix}`;
+
+      // 2. Salva in IndexedDB per la visualizzazione e il download
+      await pdfStorage.savePdfBlob(bookId, pdfBlob);
+      const pdfUrl = URL.createObjectURL(pdfBlob);
+
+      const extractedPages: string[] = pagesToSave.map(
+        (_, i) => `Pagina ${i + 1} del documento PDF scansionato`
+      );
+      const imageUrls: string[] = pagesToSave.map((p) => p.url);
+
+      const newBook: Book = {
+        book_id: bookId,
+        owner_id: 'user-default-1',
+        title,
+        author: 'Scanner CamScanner',
+        file_type: 'pdf', // Salva il libro nella libreria in PDF!
+        source: 'upload',
+        size: pdfBlob.size,
+        pages: extractedPages.length > 0 ? extractedPages : ['Documento PDF scansionato pronto per la lettura.'],
+        currentPage: 0,
+        created_at: now.toISOString(),
+        ocr_engine: 'CamScanner Ottimizzato (Senza OCR)',
+        coverColor: '#FFFFFF',
+        imageUrls: imageUrls,
+        pdfUrl: pdfUrl,
+      };
+
+      onBookAdded(newBook);
+      setShowDocGrid(false);
+      setScannedPagesList([]);
+      setRawImageForEditing(null);
+      onClose();
+    } catch (err: any) {
+      console.error('Errore durante creazione PDF in UploadModal:', err);
+      setError(err?.message || 'Errore durante la creazione del PDF.');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleEditPageFromGrid = (index: number) => {
+    const page = scannedPagesList[index];
+    if (page) {
+      setEditingPageIndex(index);
+      setRawImageForEditing(page.originalFile || page.file);
+    }
+  };
+
+  const handleDeletePageFromGrid = (index: number) => {
+    setScannedPagesList((prev) => {
+      const updated = prev.filter((_, i) => i !== index);
+      if (updated.length === 0) {
+        setShowDocGrid(false);
+      }
+      return updated.map((p, idx) => ({ ...p, pageNumber: idx + 1 }));
+    });
+  };
+
+  const handleReorderPages = (fromIndex: number, toIndex: number) => {
+    if (
+      fromIndex < 0 ||
+      toIndex < 0 ||
+      fromIndex >= scannedPagesList.length ||
+      toIndex >= scannedPagesList.length
+    )
+      return;
+    setScannedPagesList((prev) => {
+      const updated = [...prev];
+      const [moved] = updated.splice(fromIndex, 1);
+      updated.splice(toIndex, 0, moved);
+      return updated.map((p, idx) => ({ ...p, pageNumber: idx + 1 }));
+    });
+  };
+
   const handleInputChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     const files = e.target.files;
     if (files && files.length > 0) {
-      const fileToUpload = files[0];
+      handleIncomingFiles(files);
       e.target.value = '';
-      handleFile(fileToUpload, uploadMode === 'scanned_pdf');
     }
   };
 
   const handleDrop = (e: React.DragEvent<HTMLDivElement>) => {
     e.preventDefault();
     if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
-      handleFile(e.dataTransfer.files[0], uploadMode === 'scanned_pdf');
+      handleIncomingFiles(e.dataTransfer.files);
     }
   };
 
@@ -297,6 +487,33 @@ export const UploadModal: React.FC<UploadModalProps> = ({
       const ext = (file.name.split('.').pop() || '').toLowerCase();
       const file_type: 'pdf' | 'epub' | 'txt' | 'scan' | 'audio' =
         ext === 'pdf' ? 'pdf' : ext === 'epub' ? 'epub' : 'txt';
+
+      if (ext === 'pdf') {
+        const bookId = `drive-pdf-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`;
+        await pdfStorage.savePdfBlob(bookId, file);
+        const pageCount = await pdfStorage.getPdfPageCount(file);
+        const pdfUrl = URL.createObjectURL(file);
+
+        const newBook: Book = {
+          book_id: bookId,
+          owner_id: 'user-default-1',
+          title,
+          author: 'Google Drive · Documento PDF Originale',
+          file_type: 'pdf',
+          size: file.size || 1024,
+          pages: Array.from({ length: Math.max(1, pageCount) }, (_, i) => `Pagina ${i + 1} del documento PDF`),
+          source: 'upload',
+          created_at: new Date().toISOString(),
+          coverColor: '#FFFFFF',
+          currentPage: 0,
+          pdfUrl,
+        };
+
+        onBookAdded(newBook);
+        setIsDriveOpen(false);
+        onClose();
+        return;
+      }
 
       let parsed: any = null;
       try {
@@ -390,7 +607,7 @@ export const UploadModal: React.FC<UploadModalProps> = ({
                   ? 'Carica MP3/WAV/M4A e convertilo in testo con Gemini AI'
                   : uploadMode === 'scanned_pdf'
                   ? 'Estrai testo con OCR AI avanzato da scansioni PDF'
-                  : 'PDF, EPUB, TXT, Immagini, Audio o Google Drive'}
+                  : 'PDF (file originale intatto), EPUB, TXT, Immagini, Audio o Google Drive'}
               </p>
             </div>
           </div>
@@ -616,6 +833,7 @@ export const UploadModal: React.FC<UploadModalProps> = ({
               <input
                 ref={fileInputRef}
                 type="file"
+                multiple
                 accept=".pdf,.epub,.txt,.jpg,.jpeg,.png,.webp,.mp3,.wav,.m4a,.aac,.ogg,.webm,.flac,text/plain,application/pdf,image/*,audio/*"
                 onChange={handleInputChange}
                 className="hidden"
@@ -662,7 +880,7 @@ export const UploadModal: React.FC<UploadModalProps> = ({
                     ? 'MP3, WAV, M4A, AAC, OGG, WebM (nessun limite di dimensione)'
                     : uploadMode === 'scanned_pdf'
                     ? 'PDF scansionati o con immagini'
-                    : 'PDF, EPUB, TXT, Immagini o tracce Audio'}
+                    : 'PDF (mantenuto file originale), EPUB, TXT, Immagini o tracce Audio'}
                 </p>
               </div>
 
@@ -685,74 +903,113 @@ export const UploadModal: React.FC<UploadModalProps> = ({
         onFileDownloaded={handleDriveImport}
       />
 
-      {/* CamScanner Editor per ritaglio e pulizia automatica immagini caricate */}
-      {camScannerImage && (
+      {/* CamScanner Document Grid Mode per foto caricate (disposizione a 2 colonne, anteprime, riordino, continua) */}
+      {showDocGrid && !rawImageForEditing && !loading && (
+        <CamScannerDocumentGrid
+          pages={scannedPagesList}
+          documentTitle={customDocTitle}
+          onUpdateTitle={(newTitle) => setCustomDocTitle(newTitle)}
+          onAddMorePages={() => {
+            fileInputRef.current?.click();
+          }}
+          onEditPage={handleEditPageFromGrid}
+          onDeletePage={handleDeletePageFromGrid}
+          onReorderPages={handleReorderPages}
+          onSavePdfBook={() => handleFinalizePdfBook(scannedPagesList, customDocTitle)}
+          onOpenOcrWord={() => {
+            handleFinalizePdfBook(scannedPagesList, customDocTitle);
+          }}
+          onBack={() => {
+            setShowDocGrid(false);
+            setScannedPagesList([]);
+          }}
+          isSaving={loading}
+        />
+      )}
+
+      {/* CamScanner Editor se l'utente tocca una pagina per ri-ritagliarla o ruotarla */}
+      {rawImageForEditing && (
         <CamScannerEditor
-          imageFile={camScannerImage}
-          pageIndex={0}
-          totalPages={1}
-          onContinueSavePdf={(processedFile, processedUrl) => {
-            const now = new Date();
-            const dateStr = now.toLocaleDateString('it-IT');
-            const timeStr = now.toLocaleTimeString('it-IT', { hour: '2-digit', minute: '2-digit' });
-            const rawTitle = camScannerImage.name.replace(/\.[^/.]+$/, '');
-            const title = rawTitle || `Scansione ${dateStr} ${timeStr}`;
-
-            const newBook: Book = {
-              book_id: `upload-clean-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`,
-              owner_id: 'local-user',
-              title,
-              author: 'Scansione CamScanner',
-              file_type: 'pdf',
-              size: processedFile.size || 150000,
-              pages: [`Pagina 1 del documento: ${title}`],
-              imageUrls: [processedUrl],
-              source: 'upload',
-              created_at: now.toISOString(),
-              coverColor: '#FFFFFF',
-              currentPage: 0,
-              ocr_engine: 'CamScanner Ottimizzato (Senza OCR)',
-            };
-
-            onBookAdded(newBook);
-            setCamScannerImage(null);
-            onClose();
-          }}
-          onConfirm={(processedFile, processedUrl) => {
-            const now = new Date();
-            const dateStr = now.toLocaleDateString('it-IT');
-            const timeStr = now.toLocaleTimeString('it-IT', { hour: '2-digit', minute: '2-digit' });
-            const rawTitle = camScannerImage.name.replace(/\.[^/.]+$/, '');
-            const title = rawTitle || `Scansione ${dateStr} ${timeStr}`;
-
-            const newBook: Book = {
-              book_id: `upload-clean-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`,
-              owner_id: 'local-user',
-              title,
-              author: 'Scansione CamScanner',
-              file_type: 'pdf',
-              size: processedFile.size || 150000,
-              pages: [`Pagina 1 del documento: ${title}`],
-              imageUrls: [processedUrl],
-              source: 'upload',
-              created_at: now.toISOString(),
-              coverColor: '#FFFFFF',
-              currentPage: 0,
-              ocr_engine: 'CamScanner Ottimizzato (Senza OCR)',
-            };
-
-            onBookAdded(newBook);
-            setCamScannerImage(null);
-            onClose();
-          }}
-          onRetake={() => {
-            setCamScannerImage(null);
-            if (fileInputRef.current) {
-              fileInputRef.current.click();
+          imageFile={rawImageForEditing}
+          pageIndex={editingPageIndex !== null ? editingPageIndex : 0}
+          totalPages={scannedPagesList.length}
+          initialCorners={
+            editingPageIndex !== null ? scannedPagesList[editingPageIndex]?.corners : undefined
+          }
+          initialRotation={
+            editingPageIndex !== null ? scannedPagesList[editingPageIndex]?.rotation : undefined
+          }
+          initialFilter={
+            editingPageIndex !== null ? scannedPagesList[editingPageIndex]?.filter : undefined
+          }
+          onAddPage={(processedFile, processedUrl, meta) => {
+            if (editingPageIndex !== null) {
+              setScannedPagesList((prev) => {
+                const updated = [...prev];
+                updated[editingPageIndex] = {
+                  ...updated[editingPageIndex],
+                  file: processedFile,
+                  url: processedUrl,
+                  originalFile: rawImageForEditing,
+                  corners: meta?.corners || updated[editingPageIndex]?.corners,
+                  rotation: meta?.rotation ?? updated[editingPageIndex]?.rotation,
+                  filter: meta?.filter || updated[editingPageIndex]?.filter,
+                };
+                return updated;
+              });
+              setEditingPageIndex(null);
+              setRawImageForEditing(null);
+              setShowDocGrid(true);
             }
           }}
+          onContinueSavePdf={(processedFile, processedUrl, meta) => {
+            const allPages =
+              editingPageIndex !== null
+                ? scannedPagesList.map((p, idx) =>
+                    idx === editingPageIndex
+                      ? {
+                          ...p,
+                          file: processedFile,
+                          url: processedUrl,
+                          originalFile: rawImageForEditing,
+                          corners: meta?.corners || p.corners,
+                          rotation: meta?.rotation ?? p.rotation,
+                          filter: meta?.filter || p.filter,
+                        }
+                      : p
+                  )
+                : scannedPagesList;
+            handleFinalizePdfBook(allPages, customDocTitle);
+          }}
+          onConfirm={(processedFile, processedUrl, meta) => {
+            if (editingPageIndex !== null) {
+              setScannedPagesList((prev) => {
+                const updated = [...prev];
+                updated[editingPageIndex] = {
+                  ...updated[editingPageIndex],
+                  file: processedFile,
+                  url: processedUrl,
+                  originalFile: rawImageForEditing,
+                  corners: meta?.corners || updated[editingPageIndex]?.corners,
+                  rotation: meta?.rotation ?? updated[editingPageIndex]?.rotation,
+                  filter: meta?.filter || updated[editingPageIndex]?.filter,
+                };
+                return updated;
+              });
+              setEditingPageIndex(null);
+              setRawImageForEditing(null);
+              setShowDocGrid(true);
+            }
+          }}
+          onRetake={() => {
+            setRawImageForEditing(null);
+            setEditingPageIndex(null);
+            fileInputRef.current?.click();
+          }}
           onCancel={() => {
-            setCamScannerImage(null);
+            setRawImageForEditing(null);
+            setEditingPageIndex(null);
+            setShowDocGrid(true);
           }}
         />
       )}

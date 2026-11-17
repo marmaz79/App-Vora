@@ -391,6 +391,158 @@ app.post('/api/tts/generate', async (req: Request, res: Response) => {
   }
 });
 
+// Helper to combine multiple 24kHz 16-bit mono WAV buffers into one seamless WAV file
+function combineWavBuffers(wavBuffers: Buffer[]): Buffer {
+  if (wavBuffers.length === 0) return Buffer.alloc(0);
+  if (wavBuffers.length === 1) return wavBuffers[0];
+
+  const validBuffers = wavBuffers.filter((b) => b && b.length > 44);
+  if (validBuffers.length === 0) return Buffer.alloc(0);
+  if (validBuffers.length === 1) return validBuffers[0];
+
+  let totalPcmBytes = 0;
+  for (const b of validBuffers) {
+    totalPcmBytes += (b.length - 44);
+  }
+
+  const combined = Buffer.alloc(44 + totalPcmBytes);
+  // Copy 44-byte header from first buffer
+  validBuffers[0].copy(combined, 0, 0, 44);
+
+  // Update sizes in RIFF header:
+  // Offset 4: 36 + totalPcmBytes (RIFF chunk size)
+  // Offset 40: totalPcmBytes (data chunk size)
+  combined.writeUInt32LE(36 + totalPcmBytes, 4);
+  combined.writeUInt32LE(totalPcmBytes, 40);
+
+  let offset = 44;
+  for (const b of validBuffers) {
+    const pcm = b.subarray(44);
+    pcm.copy(combined, offset);
+    offset += pcm.length;
+  }
+
+  return combined;
+}
+
+// ============================================================================
+// Endpoint: Esportazione Libro o Testo in File Audio WAV da Salvare nel Dispositivo
+// ============================================================================
+app.post('/api/tts/export', async (req: Request, res: Response) => {
+  try {
+    const { text, title = 'Audiolibro', voiceName = 'Kore', rate = 1.0 } = req.body;
+
+    if (!text || typeof text !== 'string' || !text.trim()) {
+      return res.status(400).json({ error: 'Nessun testo da esportare in audio.' });
+    }
+
+    const ai = getAiClient();
+    if (!ai) {
+      return res.status(200).json({
+        fallback: true,
+        error: 'Chiave API Gemini non configurata sul server.',
+      });
+    }
+
+    const cleanFullText = text.trim();
+    // Split into readable segments of up to ~2200 characters each
+    const paragraphs = cleanFullText.split(/\n+/);
+    const chunks: string[] = [];
+    let currentChunk = '';
+
+    for (const p of paragraphs) {
+      const trimmed = p.trim();
+      if (!trimmed) continue;
+
+      if ((currentChunk + ' ' + trimmed).length > 2200) {
+        if (currentChunk.trim()) {
+          chunks.push(currentChunk.trim());
+          currentChunk = '';
+        }
+        if (trimmed.length > 2200) {
+          const sentences = trimmed.split(/(?<=[.?!])\s+/);
+          for (const s of sentences) {
+            if ((currentChunk + ' ' + s).length > 2200) {
+              if (currentChunk.trim()) chunks.push(currentChunk.trim());
+              currentChunk = s;
+            } else {
+              currentChunk += (currentChunk ? ' ' : '') + s;
+            }
+          }
+        } else {
+          currentChunk = trimmed;
+        }
+      } else {
+        currentChunk += (currentChunk ? '\n\n' : '') + trimmed;
+      }
+    }
+
+    if (currentChunk.trim()) {
+      chunks.push(currentChunk.trim());
+    }
+
+    const validVoice = AI_VOICES.some((v) => v.voiceName.toLowerCase() === voiceName.toLowerCase())
+      ? voiceName
+      : 'Kore';
+
+    const wavBuffers: Buffer[] = [];
+    const chunksToProcess = chunks.slice(0, 30);
+
+    for (const chunk of chunksToProcess) {
+      if (!chunk.trim()) continue;
+      const response = await ai.models.generateContent({
+        model: 'gemini-3.8-flash-lite-tts',
+        contents: chunk,
+        config: {
+          responseModalities: ['AUDIO'],
+          speechConfig: {
+            voiceConfig: {
+              prebuiltVoiceConfig: { voiceName: validVoice },
+            },
+          },
+        },
+      });
+
+      const base64Data = response.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data;
+      if (base64Data) {
+        wavBuffers.push(Buffer.from(base64Data, 'base64'));
+      }
+    }
+
+    if (wavBuffers.length === 0) {
+      throw new Error('Nessun dato audio generato dal modello vocale.');
+    }
+
+    const finalWavBuffer = combineWavBuffers(wavBuffers);
+    const base64Audio = finalWavBuffer.toString('base64');
+    const totalPcmBytes = Math.max(0, finalWavBuffer.length - 44);
+    const durationSeconds = Math.round(totalPcmBytes / 48000);
+
+    const safeTitle = (title || 'audiolibro')
+      .toLowerCase()
+      .replace(/[^a-z0-9àèéìòù]+/gi, '_')
+      .replace(/^_+|_+$/g, '')
+      .slice(0, 50) || 'audiolibro';
+
+    return res.json({
+      success: true,
+      audio: base64Audio,
+      mimeType: 'audio/wav',
+      filename: `${safeTitle}.wav`,
+      fileSizeBytes: finalWavBuffer.length,
+      durationSeconds,
+      voiceName: validVoice,
+      chunksCount: wavBuffers.length,
+    });
+  } catch (err: any) {
+    console.error('Errore /api/tts/export:', err);
+    return res.status(200).json({
+      fallback: true,
+      error: err?.message || 'Errore durante la generazione del file audio da esportare.',
+    });
+  }
+});
+
 // ============================================================================
 // Endpoint: Trascrizione File Audio con Gemini AI (gemini-3.5-transcribe)
 // Trascrive accuratamente file audio (MP3, WAV, M4A, OGG, AAC, WebM, FLAC) in testo

@@ -51,9 +51,12 @@ interface CamScannerEditorProps {
   imageFile: File;
   pageIndex?: number;
   totalPages?: number;
-  onAddPage?: (processedFile: File, processedUrl: string) => void;
-  onContinueSavePdf?: (processedFile: File, processedUrl: string) => void;
-  onConfirm: (processedFile: File, processedUrl: string) => void;
+  initialCorners?: QuadCorners;
+  initialRotation?: number;
+  initialFilter?: CamScannerFilterType;
+  onAddPage?: (processedFile: File, processedUrl: string, meta?: { corners: QuadCorners; rotation: number; filter: CamScannerFilterType }) => void;
+  onContinueSavePdf?: (processedFile: File, processedUrl: string, meta?: { corners: QuadCorners; rotation: number; filter: CamScannerFilterType }) => void;
+  onConfirm: (processedFile: File, processedUrl: string, meta?: { corners: QuadCorners; rotation: number; filter: CamScannerFilterType }) => void;
   onRetake: () => void;
   onCancel?: () => void;
 }
@@ -195,6 +198,9 @@ export const CamScannerEditor: React.FC<CamScannerEditorProps> = ({
   imageFile,
   pageIndex = 0,
   totalPages = 1,
+  initialCorners,
+  initialRotation,
+  initialFilter,
   onAddPage,
   onContinueSavePdf,
   onConfirm,
@@ -202,23 +208,26 @@ export const CamScannerEditor: React.FC<CamScannerEditorProps> = ({
   onCancel,
 }) => {
   const [imageSrc, setImageSrc] = useState<string>('');
-  const [rotation, setRotation] = useState<number>(0);
-  const [selectedFilter, setSelectedFilter] = useState<CamScannerFilter>('magic_color');
+  const [rotatedDisplaySrc, setRotatedDisplaySrc] = useState<string>('');
+  const [rotation, setRotation] = useState<number>(initialRotation ?? 0);
+  const [selectedFilter, setSelectedFilter] = useState<CamScannerFilter>(initialFilter ?? 'magic_color');
   const [brightness] = useState<number>(10);
   const [contrast] = useState<number>(25);
 
   // Modalità iniziale: mostra l'anteprima con i 4 angoli trascinabili per regolare il ritaglio manualmente
   const [showCropMode, setShowCropMode] = useState<boolean>(true);
-  const [selectedPreset, setSelectedPreset] = useState<AutoCropOption>('ai_auto');
+  const [selectedPreset, setSelectedPreset] = useState<AutoCropOption>(initialCorners ? 'manual' : 'ai_auto');
 
   // I 4 vertici del quadrilatero prospettico
-  const [corners, setCorners] = useState<QuadCorners>({
-    tl: { x: 0.02, y: 0.02 },
-    tr: { x: 0.98, y: 0.02 },
-    br: { x: 0.98, y: 0.98 },
-    bl: { x: 0.02, y: 0.98 },
-  });
-  const [detectedCorners, setDetectedCorners] = useState<QuadCorners | null>(null);
+  const [corners, setCorners] = useState<QuadCorners>(
+    initialCorners ?? {
+      tl: { x: 0.02, y: 0.02 },
+      tr: { x: 0.98, y: 0.02 },
+      br: { x: 0.98, y: 0.98 },
+      bl: { x: 0.02, y: 0.98 },
+    }
+  );
+  const [detectedCorners, setDetectedCorners] = useState<QuadCorners | null>(initialCorners ?? null);
 
   const [isProcessing, setIsProcessing] = useState<boolean>(false);
   const [isDetecting, setIsDetecting] = useState<boolean>(false);
@@ -243,6 +252,9 @@ export const CamScannerEditor: React.FC<CamScannerEditorProps> = ({
     rotationRef.current = rotation;
   }, [rotation]);
 
+  const rotatedCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const rotatedCanvasKeyRef = useRef<string>('');
+
   // Ascolta lo stato di caricamento di OpenCV.js
   useEffect(() => {
     const unsub = opencvService.onStatusChange((status) => {
@@ -256,16 +268,27 @@ export const CamScannerEditor: React.FC<CamScannerEditorProps> = ({
   }, []);
 
   /**
-   * Genera canvas della foto con rotazione corrente
+   * Genera canvas della foto con rotazione corrente (con cache per 60fps loupe e preview)
    */
   const getRotatedSourceCanvas = useCallback((): HTMLCanvasElement | null => {
     const img = imgRef.current;
     if (!img) return null;
 
     const rot = rotationRef.current;
+    const key = `${img.src}_${rot}_${img.naturalWidth}x${img.naturalHeight}`;
+
+    if (rotatedCanvasRef.current && rotatedCanvasKeyRef.current === key) {
+      return rotatedCanvasRef.current;
+    }
+
     const isSideways = rot === 90 || rot === 270;
-    const rotW = isSideways ? img.naturalHeight : img.naturalWidth;
-    const rotH = isSideways ? img.naturalWidth : img.naturalHeight;
+    // Cap a max 2400 per prevenire esaurimento RAM su dispositivi mobili
+    const maxSourceDim = 2400;
+    const rawW = isSideways ? img.naturalHeight : img.naturalWidth;
+    const rawH = isSideways ? img.naturalWidth : img.naturalHeight;
+    const scale = Math.min(1, maxSourceDim / Math.max(rawW, rawH));
+    const rotW = Math.round(rawW * scale);
+    const rotH = Math.round(rawH * scale);
 
     const rotCanvas = document.createElement('canvas');
     rotCanvas.width = rotW;
@@ -276,9 +299,13 @@ export const CamScannerEditor: React.FC<CamScannerEditorProps> = ({
     rotCtx.save();
     rotCtx.translate(rotW / 2, rotH / 2);
     rotCtx.rotate((rot * Math.PI) / 180);
-    rotCtx.drawImage(img, -img.naturalWidth / 2, -img.naturalHeight / 2);
+    const drawW = isSideways ? rotH : rotW;
+    const drawH = isSideways ? rotW : rotH;
+    rotCtx.drawImage(img, -drawW / 2, -drawH / 2, drawW, drawH);
     rotCtx.restore();
 
+    rotatedCanvasRef.current = rotCanvas;
+    rotatedCanvasKeyRef.current = key;
     return rotCanvas;
   }, []);
 
@@ -304,22 +331,34 @@ export const CamScannerEditor: React.FC<CamScannerEditorProps> = ({
     if (ctx) {
       ctx.drawImage(filtered, 0, 0);
     }
-  }, [corners, selectedFilter, brightness, contrast, getRotatedSourceCanvas]);
+  }, [corners, selectedFilter, brightness, contrast, rotation, getRotatedSourceCanvas]);
 
   /**
    * Esegue la pipeline di rilevamento automatico del documento con OpenCV.js
+   * Non dipende dallo stato `corners` per evitare cicli di ri-render infiniti
    */
   const runOpenCvDetection = useCallback(async (currentRot?: number): Promise<QuadCorners> => {
     const img = imgRef.current;
-    if (!img) return corners;
+    const fallback: QuadCorners = {
+      tl: { x: 0.02, y: 0.02 },
+      tr: { x: 0.98, y: 0.02 },
+      br: { x: 0.98, y: 0.98 },
+      bl: { x: 0.02, y: 0.98 },
+    };
+    if (!img) return fallback;
 
     const rot = typeof currentRot === 'number' ? currentRot : rotationRef.current;
     setIsDetecting(true);
     setStatusMessage('Rilevamento documento con OpenCV.js...');
 
+    // Crea direttamente una versione downscalata a max 800px per elaborazione ultra-rapida senza bloccare la CPU
     const isSideways = rot === 90 || rot === 270;
-    const rotW = isSideways ? img.naturalHeight : img.naturalWidth;
-    const rotH = isSideways ? img.naturalWidth : img.naturalHeight;
+    const rawW = isSideways ? img.naturalHeight : img.naturalWidth;
+    const rawH = isSideways ? img.naturalWidth : img.naturalHeight;
+    const maxDim = 800;
+    const scale = Math.min(1, maxDim / Math.max(rawW, rawH));
+    const rotW = Math.max(100, Math.round(rawW * scale));
+    const rotH = Math.max(100, Math.round(rawH * scale));
 
     const rotCanvas = document.createElement('canvas');
     rotCanvas.width = rotW;
@@ -329,12 +368,17 @@ export const CamScannerEditor: React.FC<CamScannerEditorProps> = ({
       rotCtx.save();
       rotCtx.translate(rotW / 2, rotH / 2);
       rotCtx.rotate((rot * Math.PI) / 180);
-      rotCtx.drawImage(img, -img.naturalWidth / 2, -img.naturalHeight / 2);
+      const drawW = isSideways ? rotH : rotW;
+      const drawH = isSideways ? rotW : rotH;
+      rotCtx.drawImage(img, -drawW / 2, -drawH / 2, drawW, drawH);
       rotCtx.restore();
     }
 
+    // Cedi il controllo al browser (event loop) per aggiornare la UI e prevenire ANR
+    await new Promise((resolve) => setTimeout(resolve, 20));
+
     try {
-      // Step 1: Document detection con OpenCV.js (lato lungo ~800px, gray, blur, canny, dilate, approxPolyDP 4 vertici)
+      // Step 1: Document detection con OpenCV.js (o fallback JS istantaneo se OpenCV sta caricando)
       const detected = await opencvService.detectDocumentCorners(rotCanvas);
       setCorners(detected);
       setDetectedCorners(detected);
@@ -342,65 +386,122 @@ export const CamScannerEditor: React.FC<CamScannerEditorProps> = ({
       return detected;
     } catch (err) {
       console.warn('Fallback contorni documento:', err);
-      const fallback: QuadCorners = {
-        tl: { x: 0.02, y: 0.02 },
-        tr: { x: 0.98, y: 0.02 },
-        br: { x: 0.98, y: 0.98 },
-        bl: { x: 0.02, y: 0.98 },
-      };
       setCorners(fallback);
       return fallback;
     } finally {
       setIsDetecting(false);
       setTimeout(() => setStatusMessage(''), 2200);
     }
-  }, [corners]);
+  }, []);
 
   // Caricamento immagine iniziale ed esecuzione automatica di orientamento & ritaglio
+  // Nota: gestisce correttamente React StrictMode creando un nuovo URL ad ogni montaggio e revocandolo al cleanup
   useEffect(() => {
     if (!imageFile) return;
+    let isCancelled = false;
+
+    rotatedCanvasRef.current = null;
+    rotatedCanvasKeyRef.current = '';
+    setRotatedDisplaySrc('');
+    setRotation(0);
+    rotationRef.current = 0;
+
     const url = URL.createObjectURL(imageFile);
     setImageSrc(url);
 
-    const img = new Image();
-    img.crossOrigin = 'anonymous';
-    img.onload = async () => {
-      imgRef.current = img;
+    const loadImageAndDetect = (srcToLoad: string, allowDataUrlFallback: boolean) => {
+      const img = new Image();
+      img.crossOrigin = 'anonymous';
+      img.onload = async () => {
+        if (isCancelled) return;
+        imgRef.current = img;
 
-      // Inizia in modalità ritaglio a 4 angoli trascinabili
-      setShowCropMode(true);
-      setSelectedPreset('ai_auto');
-      setSelectedFilter('magic_color');
+        // Inizia in modalità ritaglio a 4 angoli trascinabili
+        setShowCropMode(true);
+        setSelectedPreset(initialCorners ? 'manual' : 'ai_auto');
+        if (initialFilter) setSelectedFilter(initialFilter);
 
-      // Crea canvas di verifica iniziale
-      const testCanvas = document.createElement('canvas');
-      testCanvas.width = img.naturalWidth;
-      testCanvas.height = img.naturalHeight;
-      const tctx = testCanvas.getContext('2d');
-      if (tctx) {
-        tctx.drawImage(img, 0, 0);
-      }
-
-      // Step 4: Raddrizzamento automatico dell'orientamento se rilevabile
-      try {
-        const autoAngle = await opencvService.detectOrientation(testCanvas);
-        if (autoAngle !== 0) {
-          setRotation(autoAngle);
-          rotationRef.current = autoAngle;
+        if (typeof initialRotation === 'number') {
+          setRotation(initialRotation);
+          rotationRef.current = initialRotation;
+        } else {
+          // Step 4: Raddrizzamento automatico dell'orientamento se rilevabile direttamente da img
+          try {
+            const autoAngle = await opencvService.detectOrientation(img);
+            if (!isCancelled && autoAngle !== 0) {
+              setRotation(autoAngle);
+              rotationRef.current = autoAngle;
+            }
+          } catch (e) {
+            console.warn('Errore orientamento automatico:', e);
+          }
         }
-      } catch (e) {
-        console.warn('Errore orientamento automatico:', e);
-      }
 
-      // Step 1: Esegui rilevamento automatico 4 vertici
-      await runOpenCvDetection(rotationRef.current);
+        if (isCancelled) return;
+        if (initialCorners) {
+          setCorners(initialCorners);
+          setDetectedCorners(initialCorners);
+        } else {
+          // Step 1: Esegui rilevamento automatico 4 vertici
+          await runOpenCvDetection(rotationRef.current);
+        }
+      };
+      img.onerror = () => {
+        if (isCancelled || !allowDataUrlFallback) return;
+        const reader = new FileReader();
+        reader.onload = () => {
+          if (!isCancelled && typeof reader.result === 'string') {
+            setImageSrc(reader.result);
+            loadImageAndDetect(reader.result, false);
+          }
+        };
+        reader.readAsDataURL(imageFile);
+      };
+      img.src = srcToLoad;
     };
-    img.src = url;
+
+    loadImageAndDetect(url, true);
 
     return () => {
+      isCancelled = true;
       URL.revokeObjectURL(url);
     };
   }, [imageFile, runOpenCvDetection]);
+
+  // Genera immagine ruotata per il ritaglio quando rotation !== 0 così l'aspect ratio combacia al 100% con l'overlay SVG
+  useEffect(() => {
+    if (rotation === 0 || !imgRef.current) {
+      setRotatedDisplaySrc('');
+      return;
+    }
+
+    const img = imgRef.current;
+    if (!img.naturalWidth || !img.naturalHeight) return;
+
+    const isSideways = rotation === 90 || rotation === 270;
+    const maxDisplayDim = 1200;
+    const rawW = isSideways ? img.naturalHeight : img.naturalWidth;
+    const rawH = isSideways ? img.naturalWidth : img.naturalHeight;
+    const scale = Math.min(1, maxDisplayDim / Math.max(rawW, rawH));
+    const w = Math.max(100, Math.round(rawW * scale));
+    const h = Math.max(100, Math.round(rawH * scale));
+
+    const canvas = document.createElement('canvas');
+    canvas.width = w;
+    canvas.height = h;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+
+    ctx.save();
+    ctx.translate(w / 2, h / 2);
+    ctx.rotate((rotation * Math.PI) / 180);
+    const drawW = isSideways ? h : w;
+    const drawH = isSideways ? w : h;
+    ctx.drawImage(img, -drawW / 2, -drawH / 2, drawW, drawH);
+    ctx.restore();
+
+    setRotatedDisplaySrc(canvas.toDataURL('image/jpeg', 0.88));
+  }, [rotation, imageSrc]);
 
   // Aggiorna anteprima quando cambiano le selezioni
   useEffect(() => {
@@ -411,11 +512,9 @@ export const CamScannerEditor: React.FC<CamScannerEditorProps> = ({
 
   // Ruota 90 gradi
   const handleRotate = (direction: 'cw' | 'ccw' = 'cw') => {
-    setRotation((prev) => {
-      const next = direction === 'cw' ? (prev + 90) % 360 : (prev - 90 + 360) % 360;
-      rotationRef.current = next;
-      return next;
-    });
+    const next = direction === 'cw' ? (rotationRef.current + 90) % 360 : (rotationRef.current - 90 + 360) % 360;
+    rotationRef.current = next;
+    setRotation(next);
   };
 
   // Aggiorna mirino e lente d'ingrandimento 2.4x
@@ -557,62 +656,59 @@ export const CamScannerEditor: React.FC<CamScannerEditorProps> = ({
       setSelectedPreset('manual');
     }
 
-    setCorners(() => {
-      const next: QuadCorners = {
-        tl: { ...prev.tl },
-        tr: { ...prev.tr },
-        br: { ...prev.br },
-        bl: { ...prev.bl },
-      };
+    const next: QuadCorners = {
+      tl: { ...prev.tl },
+      tr: { ...prev.tr },
+      br: { ...prev.br },
+      bl: { ...prev.bl },
+    };
 
-      if (handle === 'tl') {
-        next.tl = { x: clamp(prev.tl.x + deltaX), y: clamp(prev.tl.y + deltaY) };
-      } else if (handle === 'tr') {
-        next.tr = { x: clamp(prev.tr.x + deltaX), y: clamp(prev.tr.y + deltaY) };
-      } else if (handle === 'br') {
-        next.br = { x: clamp(prev.br.x + deltaX), y: clamp(prev.br.y + deltaY) };
-      } else if (handle === 'bl') {
-        next.bl = { x: clamp(prev.bl.x + deltaX), y: clamp(prev.bl.y + deltaY) };
-      } else if (handle === 'mid_top') {
-        next.tl = { x: clamp(prev.tl.x + deltaX), y: clamp(prev.tl.y + deltaY) };
-        next.tr = { x: clamp(prev.tr.x + deltaX), y: clamp(prev.tr.y + deltaY) };
-      } else if (handle === 'mid_right') {
-        next.tr = { x: clamp(prev.tr.x + deltaX), y: clamp(prev.tr.y + deltaY) };
-        next.br = { x: clamp(prev.br.x + deltaX), y: clamp(prev.br.y + deltaY) };
-      } else if (handle === 'mid_bottom') {
-        next.bl = { x: clamp(prev.bl.x + deltaX), y: clamp(prev.bl.y + deltaY) };
-        next.br = { x: clamp(prev.br.x + deltaX), y: clamp(prev.br.y + deltaY) };
-      } else if (handle === 'mid_left') {
-        next.tl = { x: clamp(prev.tl.x + deltaX), y: clamp(prev.tl.y + deltaY) };
-        next.bl = { x: clamp(prev.bl.x + deltaX), y: clamp(prev.bl.y + deltaY) };
-      } else if (handle === 'body') {
-        const dx = Math.max(-prev.tl.x, Math.min(1 - prev.tr.x, deltaX));
-        const dy = Math.max(-prev.tl.y, Math.min(1 - prev.bl.y, deltaY));
-        next.tl = { x: clamp(prev.tl.x + dx), y: clamp(prev.tl.y + dy) };
-        next.tr = { x: clamp(prev.tr.x + dx), y: clamp(prev.tr.y + dy) };
-        next.br = { x: clamp(prev.br.x + dx), y: clamp(prev.br.y + dy) };
-        next.bl = { x: clamp(prev.bl.x + dx), y: clamp(prev.bl.y + dy) };
-      }
+    if (handle === 'tl') {
+      next.tl = { x: clamp(prev.tl.x + deltaX), y: clamp(prev.tl.y + deltaY) };
+    } else if (handle === 'tr') {
+      next.tr = { x: clamp(prev.tr.x + deltaX), y: clamp(prev.tr.y + deltaY) };
+    } else if (handle === 'br') {
+      next.br = { x: clamp(prev.br.x + deltaX), y: clamp(prev.br.y + deltaY) };
+    } else if (handle === 'bl') {
+      next.bl = { x: clamp(prev.bl.x + deltaX), y: clamp(prev.bl.y + deltaY) };
+    } else if (handle === 'mid_top') {
+      next.tl = { x: clamp(prev.tl.x + deltaX), y: clamp(prev.tl.y + deltaY) };
+      next.tr = { x: clamp(prev.tr.x + deltaX), y: clamp(prev.tr.y + deltaY) };
+    } else if (handle === 'mid_right') {
+      next.tr = { x: clamp(prev.tr.x + deltaX), y: clamp(prev.tr.y + deltaY) };
+      next.br = { x: clamp(prev.br.x + deltaX), y: clamp(prev.br.y + deltaY) };
+    } else if (handle === 'mid_bottom') {
+      next.bl = { x: clamp(prev.bl.x + deltaX), y: clamp(prev.bl.y + deltaY) };
+      next.br = { x: clamp(prev.br.x + deltaX), y: clamp(prev.br.y + deltaY) };
+    } else if (handle === 'mid_left') {
+      next.tl = { x: clamp(prev.tl.x + deltaX), y: clamp(prev.tl.y + deltaY) };
+      next.bl = { x: clamp(prev.bl.x + deltaX), y: clamp(prev.bl.y + deltaY) };
+    } else if (handle === 'body') {
+      const dx = Math.max(-prev.tl.x, Math.min(1 - prev.tr.x, deltaX));
+      const dy = Math.max(-prev.tl.y, Math.min(1 - prev.bl.y, deltaY));
+      next.tl = { x: clamp(prev.tl.x + dx), y: clamp(prev.tl.y + dy) };
+      next.tr = { x: clamp(prev.tr.x + dx), y: clamp(prev.tr.y + dy) };
+      next.br = { x: clamp(prev.br.x + dx), y: clamp(prev.br.y + dy) };
+      next.bl = { x: clamp(prev.bl.x + dx), y: clamp(prev.bl.y + dy) };
+    }
 
-      let updatedPt = next.tl;
-      if (handle === 'tl') updatedPt = next.tl;
-      else if (handle === 'tr') updatedPt = next.tr;
-      else if (handle === 'br') updatedPt = next.br;
-      else if (handle === 'bl') updatedPt = next.bl;
-      else if (handle === 'mid_top')
-        updatedPt = { x: (next.tl.x + next.tr.x) / 2, y: (next.tl.y + next.tr.y) / 2 };
-      else if (handle === 'mid_right')
-        updatedPt = { x: (next.tr.x + next.br.x) / 2, y: (next.tr.y + next.br.y) / 2 };
-      else if (handle === 'mid_bottom')
-        updatedPt = { x: (next.bl.x + next.br.x) / 2, y: (next.bl.y + next.br.y) / 2 };
-      else if (handle === 'mid_left')
-        updatedPt = { x: (next.tl.x + next.bl.x) / 2, y: (next.tl.y + next.bl.y) / 2 };
+    let updatedPt = next.tl;
+    if (handle === 'tl') updatedPt = next.tl;
+    else if (handle === 'tr') updatedPt = next.tr;
+    else if (handle === 'br') updatedPt = next.br;
+    else if (handle === 'bl') updatedPt = next.bl;
+    else if (handle === 'mid_top')
+      updatedPt = { x: (next.tl.x + next.tr.x) / 2, y: (next.tl.y + next.tr.y) / 2 };
+    else if (handle === 'mid_right')
+      updatedPt = { x: (next.tr.x + next.br.x) / 2, y: (next.tr.y + next.br.y) / 2 };
+    else if (handle === 'mid_bottom')
+      updatedPt = { x: (next.bl.x + next.br.x) / 2, y: (next.bl.y + next.br.y) / 2 };
+    else if (handle === 'mid_left')
+      updatedPt = { x: (next.tl.x + next.bl.x) / 2, y: (next.tl.y + next.bl.y) / 2 };
 
-      setLoupePoint(updatedPt);
-      updateLoupeCanvas(updatedPt);
-
-      return next;
-    });
+    setCorners(next);
+    setLoupePoint(updatedPt);
+    updateLoupeCanvas(updatedPt);
   };
 
   const handlePointerUp = (e: React.PointerEvent) => {
@@ -682,7 +778,11 @@ export const CamScannerEditor: React.FC<CamScannerEditorProps> = ({
     const result = await getProcessedResult();
     setIsProcessing(false);
     if (result && onAddPage) {
-      onAddPage(result.file, result.url);
+      onAddPage(result.file, result.url, {
+        corners,
+        rotation: rotationRef.current,
+        filter: selectedFilter,
+      });
     }
   };
 
@@ -692,10 +792,15 @@ export const CamScannerEditor: React.FC<CamScannerEditorProps> = ({
     const result = await getProcessedResult();
     setIsProcessing(false);
     if (result) {
+      const meta = {
+        corners,
+        rotation: rotationRef.current,
+        filter: selectedFilter,
+      };
       if (onContinueSavePdf) {
-        onContinueSavePdf(result.file, result.url);
+        onContinueSavePdf(result.file, result.url, meta);
       } else {
-        onConfirm(result.file, result.url);
+        onConfirm(result.file, result.url, meta);
       }
     }
   };
@@ -783,69 +888,36 @@ export const CamScannerEditor: React.FC<CamScannerEditorProps> = ({
       aria-label="Editor Scansione CamScanner - Ritaglio Prospettico e Pulizia"
       className="fixed inset-0 z-50 bg-black text-white flex flex-col justify-between overflow-hidden select-none font-sans"
     >
-      {/* 1. Header con stile scuro, bordo bianco e badge OpenCV.js */}
-      <header className="bg-black/90 border-b border-white/20 text-white px-3 sm:px-4 py-2.5 flex items-center justify-between shrink-0 z-20 backdrop-blur-md">
-        <div className="flex items-center gap-2 min-w-0">
+      {/* 1. Header con stile scuro, bordo bianco e badge OpenCV.js (layout anti-sovrapposizione mobile) */}
+      <header className="bg-black/90 border-b border-white/20 text-white px-3 sm:px-4 py-2 flex flex-wrap items-center justify-between gap-2 shrink-0 z-20 backdrop-blur-md">
+        <div className="flex items-center gap-2 min-w-0 flex-1 sm:flex-initial">
           <Wand2 size={18} className="text-[#FFD23F] shrink-0" />
           <div className="flex flex-col min-w-0">
             <h2 className="text-sm font-bold text-white tracking-wide truncate">
               Scanner CamScanner
             </h2>
-            <div className="flex items-center gap-1.5 text-[10px] text-white/70">
-              <span>Pag. {pageIndex + 1} {totalPages > 1 ? `di ${totalPages}` : ''}</span>
+            <div className="flex items-center gap-1.5 text-[10px] text-white/70 truncate">
+              <span className="shrink-0">Pag. {pageIndex + 1} {totalPages > 1 ? `di ${totalPages}` : ''}</span>
               {openCvStatus === 'loading' && (
-                <span className="flex items-center gap-1 text-[#FFD23F] font-medium">
-                  <Loader2 size={10} className="animate-spin" />
-                  Caricamento OpenCV...
+                <span className="flex items-center gap-1 text-[#FFD23F] font-medium truncate">
+                  <Loader2 size={10} className="animate-spin shrink-0" />
+                  <span className="truncate">OpenCV...</span>
                 </span>
               )}
               {openCvStatus === 'ready' && (
-                <span className="text-emerald-400 font-medium">✓ OpenCV.js Pronto</span>
+                <span className="text-emerald-400 font-medium truncate">✓ OpenCV.js</span>
               )}
             </div>
           </div>
         </div>
 
-        {/* Selettore Vista: Ritaglio 4 Angoli vs Anteprima Pulita */}
-        <div className="flex items-center bg-transparent border-2 border-white rounded-full p-0.5 shadow-sm">
-          <button
-            type="button"
-            onClick={() => setShowCropMode(true)}
-            className={`flex items-center gap-1 px-3 py-1 rounded-full text-xs font-bold transition-all ${
-              showCropMode
-                ? 'bg-[#FFD23F] text-slate-950 font-black shadow-accent-glow'
-                : 'text-white hover:text-white/80'
-            }`}
-            title="Mostra i 4 angoli trascinabili di ritaglio prospettico"
-          >
-            <Crop size={12} className={showCropMode ? 'text-slate-950 stroke-[2.5]' : 'text-white'} />
-            <span>Ritaglio</span>
-          </button>
-          <button
-            type="button"
-            onClick={() => {
-              setShowCropMode(false);
-              renderProcessedPreview();
-            }}
-            className={`flex items-center gap-1 px-3 py-1 rounded-full text-xs font-bold transition-all ${
-              !showCropMode
-                ? 'bg-[#FFD23F] text-slate-950 font-black shadow-accent-glow'
-                : 'text-white hover:text-white/80'
-            }`}
-            title="Mostra anteprima del documento pulito e raddrizzato"
-          >
-            <Eye size={12} className={!showCropMode ? 'text-slate-950 stroke-[2.5]' : 'text-white'} />
-            <span>Anteprima</span>
-          </button>
-        </div>
-
-        {/* Pulsante Continua rapido nell'header */}
-        <div className="flex items-center gap-1.5">
+        {/* Pulsante Continua + Chiudi */}
+        <div className="flex items-center gap-1.5 shrink-0 sm:order-last">
           <button
             type="button"
             onClick={handleContinueSavePdf}
             disabled={isProcessing}
-            className="flex items-center gap-1 px-3.5 py-1.5 rounded-full bg-[#FFD23F] text-slate-950 font-black text-xs hover:bg-[#FFE47A] active:scale-95 transition-all disabled:opacity-50 shadow-accent-glow"
+            className="flex items-center gap-1 px-3 sm:px-3.5 py-1.5 rounded-full bg-[#FFD23F] text-slate-950 font-black text-xs hover:bg-[#FFE47A] active:scale-95 transition-all disabled:opacity-50 shadow-accent-glow"
             title="Crea PDF con le sole immagini già ritagliate e pulite, senza OCR"
           >
             {isProcessing ? (
@@ -860,12 +932,44 @@ export const CamScannerEditor: React.FC<CamScannerEditorProps> = ({
             <button
               type="button"
               onClick={onCancel}
-              className="w-8 h-8 rounded-full bg-transparent border-2 border-white text-white hover:bg-white/10 flex items-center justify-center transition-colors"
+              className="w-8 h-8 rounded-full bg-transparent border-2 border-white text-white hover:bg-white/10 flex items-center justify-center transition-colors shrink-0"
               aria-label="Chiudi"
             >
               <X size={15} className="text-white" />
             </button>
           )}
+        </div>
+
+        {/* Selettore Vista: Ritaglio 4 Angoli vs Anteprima Pulita */}
+        <div className="w-full sm:w-auto flex justify-center order-last sm:order-none">
+          <div className="flex items-center bg-transparent border-2 border-white rounded-full p-0.5 shadow-sm">
+            <button
+              type="button"
+              onClick={() => setShowCropMode(true)}
+              className={`flex items-center gap-1 px-3 py-1 rounded-full text-xs font-bold transition-all ${
+                showCropMode
+                  ? 'bg-[#FFD23F] text-slate-950 font-black shadow-accent-glow'
+                  : 'text-white hover:text-white/80'
+              }`}
+              title="Mostra i 4 angoli trascinabili di ritaglio prospettico"
+            >
+              <Crop size={12} className={showCropMode ? 'text-slate-950 stroke-[2.5]' : 'text-white'} />
+              <span>Ritaglio</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setShowCropMode(false)}
+              className={`flex items-center gap-1 px-3 py-1 rounded-full text-xs font-bold transition-all ${
+                !showCropMode
+                  ? 'bg-[#FFD23F] text-slate-950 font-black shadow-accent-glow'
+                  : 'text-white hover:text-white/80'
+              }`}
+              title="Mostra anteprima del documento pulito e raddrizzato"
+            >
+              <Eye size={12} className={!showCropMode ? 'text-slate-950 stroke-[2.5]' : 'text-white'} />
+              <span>Anteprima</span>
+            </button>
+          </div>
         </div>
       </header>
 
@@ -911,19 +1015,15 @@ export const CamScannerEditor: React.FC<CamScannerEditorProps> = ({
       <main className="flex-1 overflow-hidden relative flex items-center justify-center p-2 sm:p-4 bg-black select-none">
         {/* MODALITÀ RITAGLIO A 4 ANGOLI TRASCINABILI */}
         <div
-          className={`relative max-w-full max-h-[62vh] sm:max-h-[68vh] items-center justify-center touch-none overflow-hidden select-none ${
-            showCropMode ? 'flex' : 'hidden'
+          className={`relative max-w-full max-h-[54vh] sm:max-h-[64vh] items-center justify-center touch-none select-none ${
+            showCropMode ? 'inline-flex' : 'hidden'
           }`}
         >
-          {imageSrc && (
+          {(rotatedDisplaySrc || imageSrc) && (
             <img
-              src={imageSrc}
+              src={rotatedDisplaySrc || imageSrc}
               alt="Scansione da ritagliare"
-              style={{
-                transform: `rotate(${rotation}deg)`,
-                transformOrigin: 'center center',
-              }}
-              className="max-h-[58vh] sm:max-h-[64vh] max-w-full object-contain pointer-events-none rounded-lg"
+              className="block max-h-[52vh] sm:max-h-[62vh] max-w-full w-auto h-auto object-contain pointer-events-none rounded-lg"
             />
           )}
 

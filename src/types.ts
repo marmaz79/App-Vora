@@ -23,6 +23,7 @@ export interface Book {
   coverColor?: string;
   imageUrls?: string[];
   audioUrl?: string;
+  pdfUrl?: string;
   bookmarks?: Bookmark[];
 }
 

@@ -24,11 +24,16 @@ import {
   Moon,
   Sun,
   Layers,
+  Sparkles,
 } from 'lucide-react';
+import { copyTextToClipboard } from '../utils/clipboard';
 import { fileParser } from '../services/fileParser';
 import { storageService } from '../services/storageService';
 import { BookmarksModal } from './BookmarksModal';
 import { VoraLogo } from './VoraLogo';
+import { pdfStorage } from '../services/pdfStorage';
+import { pdfjsLib } from '../services/pdfRenderer';
+import { PdfPageCanvas, PdfFilterMode } from './PdfPageCanvas';
 
 interface PdfDocumentViewProps {
   book: Book;
@@ -58,6 +63,56 @@ export const PdfDocumentView: React.FC<PdfDocumentViewProps> = ({
   );
   const [showBookmarksModal, setShowBookmarksModal] = useState<boolean>(false);
   const [bookmarkNotice, setBookmarkNotice] = useState<string | null>(null);
+  const [pdfBlobUrl, setPdfBlobUrl] = useState<string | null>(book.pdfUrl || null);
+  const [pdfDocument, setPdfDocument] = useState<any>(null);
+  const [pdfDocPagesCount, setPdfDocPagesCount] = useState<number>(0);
+  const [pdfDocLoading, setPdfDocLoading] = useState<boolean>(book.file_type === 'pdf');
+
+  useEffect(() => {
+    let isMounted = true;
+    if (book.file_type === 'pdf') {
+      setPdfDocLoading(true);
+      pdfStorage.getPdfBlob(book.book_id).then(async (blob) => {
+        try {
+          let arrayBuffer: ArrayBuffer | null = null;
+          if (blob) {
+            arrayBuffer = await blob.arrayBuffer();
+          } else if (book.pdfUrl || pdfBlobUrl) {
+            const res = await fetch(book.pdfUrl || pdfBlobUrl!);
+            arrayBuffer = await res.arrayBuffer();
+          }
+          if (arrayBuffer && isMounted) {
+            const loadingTask = pdfjsLib.getDocument({
+              data: new Uint8Array(arrayBuffer),
+              cMapPacked: true,
+            });
+            const doc = await loadingTask.promise;
+            if (isMounted) {
+              setPdfDocument(doc);
+              setPdfDocPagesCount(doc.numPages);
+              setPdfDocLoading(false);
+            }
+          } else if (isMounted) {
+            setPdfDocLoading(false);
+          }
+        } catch (e) {
+          console.warn('PDF.js render init error:', e);
+          if (isMounted) setPdfDocLoading(false);
+        }
+      });
+
+      pdfStorage.getPdfUrl(book.book_id, book.pdfUrl).then((url) => {
+        if (isMounted && url) {
+          setPdfBlobUrl(url);
+        }
+      });
+    } else {
+      setPdfDocLoading(false);
+    }
+    return () => {
+      isMounted = false;
+    };
+  }, [book.book_id, book.pdfUrl, book.file_type]);
 
   // Active reading time tracking in PDF view
   useEffect(() => {
@@ -113,38 +168,41 @@ export const PdfDocumentView: React.FC<PdfDocumentViewProps> = ({
   }, []);
 
   const handleToggleFullscreen = async () => {
+    const nextState = !isFullscreen;
+    setIsFullscreen(nextState);
+    setBookmarkNotice(
+      nextState
+        ? '⛶ Pieno schermo attivo (controlli in basso nascosti)'
+        : 'Visualizzazione standard (controlli visibili)'
+    );
+    setTimeout(() => setBookmarkNotice(null), 2500);
+
     try {
-      if (!document.fullscreenElement) {
+      if (nextState) {
         const elem = document.documentElement;
-        if (elem.requestFullscreen) {
-          await elem.requestFullscreen();
-        } else if ((elem as any).webkitRequestFullscreen) {
-          await (elem as any).webkitRequestFullscreen();
-        } else if ((elem as any).msRequestFullscreen) {
-          await (elem as any).msRequestFullscreen();
+        if (!document.fullscreenElement) {
+          if (elem.requestFullscreen) {
+            await elem.requestFullscreen();
+          } else if ((elem as any).webkitRequestFullscreen) {
+            await (elem as any).webkitRequestFullscreen();
+          } else if ((elem as any).msRequestFullscreen) {
+            await (elem as any).msRequestFullscreen();
+          }
         }
-        setIsFullscreen(true);
-        setBookmarkNotice('⛶ Visualizzazione a pieno schermo');
       } else {
-        if (document.exitFullscreen) {
-          await document.exitFullscreen();
-        } else if ((document as any).webkitExitFullscreen) {
-          await (document as any).webkitExitFullscreen();
-        } else if ((document as any).msExitFullscreen) {
-          await (document as any).msExitFullscreen();
+        if (document.fullscreenElement) {
+          if (document.exitFullscreen) {
+            await document.exitFullscreen();
+          } else if ((document as any).webkitExitFullscreen) {
+            await (document as any).webkitExitFullscreen();
+          } else if ((document as any).msExitFullscreen) {
+            await (document as any).msExitFullscreen();
+          }
         }
-        setIsFullscreen(false);
-        setBookmarkNotice('Visualizzazione standard');
       }
     } catch {
       // Fallback per iframe / browser con restrizioni di permessi
-      setIsFullscreen((prev) => {
-        const next = !prev;
-        setBookmarkNotice(next ? '⛶ Pieno schermo attivo' : 'Visualizzazione standard');
-        return next;
-      });
     }
-    setTimeout(() => setBookmarkNotice(null), 2500);
   };
 
   const handleBack = () => {
@@ -183,27 +241,29 @@ export const PdfDocumentView: React.FC<PdfDocumentViewProps> = ({
     }
   }, [initialNightMode]);
 
-  // Modalità Notte Adobe per foto e scansioni di documenti (inversione intelligente del contrasto)
-  const [invertScansMode, setInvertScansMode] = useState<boolean>(() => {
+  // Smart Invert Filter mode for PDF:
+  // 'smart-invert': Inverts document background/text while keeping embedded photos in 100% natural colors
+  // 'full-invert': Universal Adobe-style inversion across everything
+  const [pdfFilterMode, setPdfFilterMode] = useState<PdfFilterMode>(() => {
     try {
-      const stored = localStorage.getItem('vora_pdf_invert_scans');
-      if (stored !== null) return stored === 'true';
-      return true; // Predefinito attivo per garantire l'effetto Adobe Night Mode
+      const stored = localStorage.getItem('vora_pdf_filter_mode');
+      if (stored === 'full-invert' || stored === 'smart-invert') return stored;
+      return 'smart-invert';
     } catch {
-      return true;
+      return 'smart-invert';
     }
   });
 
-  const handleToggleInvertScans = () => {
-    setInvertScansMode((prev) => {
-      const next = !prev;
+  const handleToggleFilterMode = () => {
+    setPdfFilterMode((prev) => {
+      const next: PdfFilterMode = prev === 'smart-invert' ? 'full-invert' : 'smart-invert';
       try {
-        localStorage.setItem('vora_pdf_invert_scans', next ? 'true' : 'false');
+        localStorage.setItem('vora_pdf_filter_mode', next);
       } catch {}
       setBookmarkNotice(
-        next
-          ? '🌙 Modalità notte Adobe attiva: sfondo scuro e testo chiaro applicati alle foto'
-          : '☀️ Colori originali delle scansioni e foto ripristinati'
+        next === 'smart-invert'
+          ? '✨ Smart Invert attivo: sfondo scuro e testo chiaro, foto a colori naturali!'
+          : '🌙 Inversione totale attiva: alto contrasto Adobe universale.'
       );
       setTimeout(() => setBookmarkNotice(null), 3000);
       return next;
@@ -218,7 +278,7 @@ export const PdfDocumentView: React.FC<PdfDocumentViewProps> = ({
       } catch {}
       setBookmarkNotice(
         next
-          ? '🌙 Modalità notte Adobe attivata in tutto il PDF (anche per foto e scansioni)'
+          ? '🌙 Modalità notte attiva (Smart Invert: foto a colori originali)'
           : '☀️ Modalità giorno ripristinata'
       );
       setTimeout(() => setBookmarkNotice(null), 3000);
@@ -276,7 +336,7 @@ export const PdfDocumentView: React.FC<PdfDocumentViewProps> = ({
     return (book.pages || []).map((p) => fileParser.cleanCorruptedText(p));
   }, [book.pages]);
 
-  const totalPages = sanitizedPages.length || 1;
+  const totalPages = pdfDocPagesCount || sanitizedPages.length || 1;
 
   // Sync current page with parent callback
   useEffect(() => {
@@ -302,11 +362,14 @@ export const PdfDocumentView: React.FC<PdfDocumentViewProps> = ({
     const clamped = Math.max(0, Math.min(pageIndex, totalPages - 1));
     setCurrentPage(clamped);
 
-    if (viewMode === 'continuous' && pageRefs.current[clamped]) {
-      pageRefs.current[clamped]?.scrollIntoView({
-        behavior: 'smooth',
-        block: 'start',
-      });
+    if (viewMode === 'continuous') {
+      const el = document.getElementById(`pdf-page-${clamped}`) || pageRefs.current[clamped];
+      if (el) {
+        el.scrollIntoView({
+          behavior: 'smooth',
+          block: 'start',
+        });
+      }
     }
   };
 
@@ -318,15 +381,16 @@ export const PdfDocumentView: React.FC<PdfDocumentViewProps> = ({
     let closestIndex = 0;
     let minDistance = Infinity;
 
-    pageRefs.current.forEach((el, index) => {
-      if (!el) return;
+    for (let index = 0; index < totalPages; index++) {
+      const el = document.getElementById(`pdf-page-${index}`) || pageRefs.current[index];
+      if (!el) continue;
       const offsetTop = el.offsetTop;
       const distance = Math.abs(offsetTop - containerTop);
       if (distance < minDistance) {
         minDistance = distance;
         closestIndex = index;
       }
-    });
+    }
 
     if (closestIndex !== currentPage) {
       setCurrentPage(closestIndex);
@@ -340,9 +404,10 @@ export const PdfDocumentView: React.FC<PdfDocumentViewProps> = ({
   const handleCopyCurrentPage = () => {
     const text = sanitizedPages[currentPage] || '';
     if (text) {
-      navigator.clipboard.writeText(text);
-      setIsCopied(true);
-      setTimeout(() => setIsCopied(false), 2000);
+      copyTextToClipboard(text).then(() => {
+        setIsCopied(true);
+        setTimeout(() => setIsCopied(false), 2000);
+      });
     }
   };
 
@@ -440,36 +505,66 @@ export const PdfDocumentView: React.FC<PdfDocumentViewProps> = ({
           </p>
         </div>
 
-        {/* Quick Bookmark Toggle Button */}
-        <button
-          type="button"
-          onClick={() => handleToggleBookmark(currentPage)}
-          className={`min-h-[44px] px-3 sm:px-4 py-2 rounded-xl border flex items-center gap-2 transition-all focus-visible:outline-none focus-visible:ring-2 shrink-0 active:scale-95 ${
-            isCurrentPageBookmarked
-              ? 'bg-[#FFD23F] text-slate-950 border-[#E6B800] font-black shadow-accent-glow focus-visible:ring-[#FFD23F]'
-              : isNightMode
-                ? 'bg-zinc-900 text-white border-zinc-800 hover:border-zinc-700 hover:bg-zinc-800 focus-visible:ring-[#2BA8A2]'
-                : 'bg-[#2BA8A2] text-white border-none hover:bg-[#3CC4BD] shadow-xs focus-visible:ring-[#FFD23F]'
-          }`}
-          aria-label={
-            isCurrentPageBookmarked
-              ? `Pagina ${currentPage + 1} salvata nei segnalibri. Tocca per rimuovere.`
-              : `Salva Pagina ${currentPage + 1} nei segnalibri.`
-          }
-          title={
-            isCurrentPageBookmarked
-              ? 'Rimuovi segnalibro da questa pagina'
-              : 'Aggiungi segnalibro a questa pagina'
-          }
-        >
-          <BookmarkIcon
-            size={19}
-            className={`shrink-0 m-0.5 ${isCurrentPageBookmarked ? 'fill-slate-950 text-slate-950' : 'text-white'}`}
-          />
-          <span className="hidden sm:inline text-xs font-bold ml-0.5">
-            {isCurrentPageBookmarked ? 'Salvata' : 'Segnalibro'}
-          </span>
-        </button>
+        {/* Header Right Actions: Fullscreen Toggle + Bookmark */}
+        <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
+          <button
+            type="button"
+            onClick={handleToggleFullscreen}
+            className={`min-h-[44px] px-3 sm:px-3.5 py-2 rounded-xl border flex items-center gap-1.5 transition-all focus-visible:outline-none focus-visible:ring-2 shrink-0 active:scale-95 cursor-pointer ${
+              isFullscreen
+                ? 'bg-[#FFD23F] text-slate-950 border-[#E6B800] font-black shadow-accent-glow focus-visible:ring-[#FFD23F]'
+                : isNightMode
+                  ? 'bg-zinc-900 text-white border-zinc-800 hover:border-zinc-700 hover:bg-zinc-800 focus-visible:ring-[#2BA8A2]'
+                  : 'bg-[#2BA8A2] text-white border-none hover:bg-[#3CC4BD] shadow-xs focus-visible:ring-[#FFD23F]'
+            }`}
+            title={
+              isFullscreen
+                ? 'Pieno schermo attivo: tocca per mostrare i controlli in basso'
+                : 'Attiva pieno schermo (nascondi controlli in basso)'
+            }
+            aria-label={isFullscreen ? 'Mostra controlli in basso' : 'Attiva pieno schermo'}
+          >
+            {isFullscreen ? (
+              <Minimize2 size={18} className="shrink-0 text-slate-950 m-0.5" />
+            ) : (
+              <Maximize2 size={18} className="shrink-0 text-white m-0.5" />
+            )}
+            <span className="hidden md:inline text-xs font-bold ml-0.5">
+              {isFullscreen ? 'Riduci' : 'Pieno Schermo'}
+            </span>
+          </button>
+
+          {/* Quick Bookmark Toggle Button */}
+          <button
+            type="button"
+            onClick={() => handleToggleBookmark(currentPage)}
+            className={`min-h-[44px] px-3 sm:px-4 py-2 rounded-xl border flex items-center gap-2 transition-all focus-visible:outline-none focus-visible:ring-2 shrink-0 active:scale-95 cursor-pointer ${
+              isCurrentPageBookmarked
+                ? 'bg-[#FFD23F] text-slate-950 border-[#E6B800] font-black shadow-accent-glow focus-visible:ring-[#FFD23F]'
+                : isNightMode
+                  ? 'bg-zinc-900 text-white border-zinc-800 hover:border-zinc-700 hover:bg-zinc-800 focus-visible:ring-[#2BA8A2]'
+                  : 'bg-[#2BA8A2] text-white border-none hover:bg-[#3CC4BD] shadow-xs focus-visible:ring-[#FFD23F]'
+            }`}
+            aria-label={
+              isCurrentPageBookmarked
+                ? `Pagina ${currentPage + 1} salvata nei segnalibri. Tocca per rimuovere.`
+                : `Salva Pagina ${currentPage + 1} nei segnalibri.`
+            }
+            title={
+              isCurrentPageBookmarked
+                ? 'Rimuovi segnalibro da questa pagina'
+                : 'Aggiungi segnalibro a questa pagina'
+            }
+          >
+            <BookmarkIcon
+              size={19}
+              className={`shrink-0 m-0.5 ${isCurrentPageBookmarked ? 'fill-slate-950 text-slate-950' : 'text-white'}`}
+            />
+            <span className="hidden sm:inline text-xs font-bold ml-0.5">
+              {isCurrentPageBookmarked ? 'Salvata' : 'Segnalibro'}
+            </span>
+          </button>
+        </div>
       </header>
 
       {/* Notifica rapida azione segnalibro */}
@@ -497,13 +592,75 @@ export const PdfDocumentView: React.FC<PdfDocumentViewProps> = ({
           isFullscreen ? 'p-2 sm:p-4 md:p-6' : 'p-4 sm:p-8'
         }`}
       >
-        <div
-          style={{ transform: `scale(${zoomLevel / 100})`, transformOrigin: 'top center' }}
-          className={`transition-all duration-150 flex flex-col items-center gap-6 sm:gap-8 w-full print:transform-none print:max-w-none print:w-full ${
-            isFullscreen ? 'max-w-4xl lg:max-w-5xl xl:max-w-6xl' : 'max-w-3xl'
-          }`}
-        >
-          {viewMode === 'continuous' ? (
+        {pdfDocLoading ? (
+          <div className="flex flex-col items-center justify-center p-12 text-center text-white my-auto">
+            <div className="w-10 h-10 border-3 border-[#FFD23F] border-t-transparent rounded-full animate-spin mb-3" />
+            <p className="text-sm font-bold">Caricamento pagine del PDF originale...</p>
+          </div>
+        ) : pdfDocument ? (
+          <div className="w-full flex-1 flex flex-col items-center justify-start max-w-4xl">
+            {/* Barra informativa file PDF originale */}
+            <div className="w-full flex items-center justify-between px-3 sm:px-4 py-2.5 bg-zinc-900 border border-zinc-800 rounded-2xl mb-2 text-xs text-zinc-300 shadow-md">
+              <div className="flex items-center gap-2 min-w-0">
+                <span className="w-2.5 h-2.5 rounded-full bg-[#FFD23F] animate-pulse shrink-0" />
+                <span className="font-bold text-white truncate">PDF: {book.title}</span>
+                <span className="hidden sm:inline text-zinc-400">· {totalPages} {totalPages === 1 ? 'pagina' : 'pagine'}</span>
+              </div>
+              {pdfBlobUrl && (
+                <div className="flex items-center gap-2 shrink-0">
+                  <a
+                    href={pdfBlobUrl}
+                    download={`${book.title}.pdf`}
+                    className="px-3 py-1 rounded-lg bg-[#FFD23F] text-slate-950 hover:bg-[#ffe066] font-bold flex items-center gap-1.5 transition-all text-xs"
+                    title="Scarica il file PDF originale sul tuo dispositivo"
+                  >
+                    Scarica PDF
+                  </a>
+                </div>
+              )}
+            </div>
+
+            {/* Visualizzazione effettiva del contenuto delle pagine del PDF su Canvas */}
+            {viewMode === 'continuous' ? (
+              <div className="w-full flex flex-col items-center">
+                {Array.from({ length: totalPages }, (_, i) => i + 1).map((pageNum) => (
+                  <PdfPageCanvas
+                    key={pageNum}
+                    pdfDocument={pdfDocument}
+                    pageNumber={pageNum}
+                    zoomLevel={zoomLevel}
+                    isNightMode={isNightMode}
+                    filterMode={pdfFilterMode}
+                    onToggleFilterMode={handleToggleFilterMode}
+                    title={book.title}
+                    totalPages={totalPages}
+                  />
+                ))}
+              </div>
+            ) : (
+              <div className="w-full flex flex-col items-center">
+                <PdfPageCanvas
+                  key={currentPage + 1}
+                  pdfDocument={pdfDocument}
+                  pageNumber={currentPage + 1}
+                  zoomLevel={zoomLevel}
+                  isNightMode={isNightMode}
+                  filterMode={pdfFilterMode}
+                  onToggleFilterMode={handleToggleFilterMode}
+                  title={book.title}
+                  totalPages={totalPages}
+                />
+              </div>
+            )}
+          </div>
+        ) : (
+          <div
+            style={{ transform: `scale(${zoomLevel / 100})`, transformOrigin: 'top center' }}
+            className={`transition-all duration-150 flex flex-col items-center gap-6 sm:gap-8 w-full print:transform-none print:max-w-none print:w-full ${
+              isFullscreen ? 'max-w-4xl lg:max-w-5xl xl:max-w-6xl' : 'max-w-3xl'
+            }`}
+          >
+            {viewMode === 'continuous' ? (
             /* Continuous View: All Pages Stacked */
             sanitizedPages.map((pageText, index) => (
               <div
@@ -586,44 +743,48 @@ export const PdfDocumentView: React.FC<PdfDocumentViewProps> = ({
                         <div className="flex items-center gap-1.5 font-bold">
                           <span
                             className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border text-[10px] font-bold transition-all ${
-                              isNightMode && invertScansMode
-                                ? 'bg-zinc-900 border-zinc-700 text-zinc-200'
+                              isNightMode && pdfFilterMode === 'smart-invert'
+                                ? 'bg-zinc-900 border-[#FFD23F]/40 text-[#FFD23F]'
                                 : isNightMode
-                                  ? 'bg-zinc-900 border-zinc-700 text-zinc-400'
+                                  ? 'bg-zinc-900 border-zinc-700 text-zinc-200'
                                   : 'bg-zinc-100 border-zinc-200 text-zinc-600'
                             }`}
                           >
-                            <Moon
-                              size={11}
-                              className={isNightMode && invertScansMode ? 'fill-current text-white' : 'text-zinc-400'}
-                            />
+                            {isNightMode && pdfFilterMode === 'smart-invert' ? (
+                              <Sparkles size={11} className="text-[#FFD23F]" />
+                            ) : (
+                              <Moon
+                                size={11}
+                                className={isNightMode ? 'fill-current text-white' : 'text-zinc-400'}
+                              />
+                            )}
                             {isNightMode
-                              ? invertScansMode
-                                ? 'Modalità Notte Adobe (Scansione invertita)'
-                                : 'Scansione a colori originali'
+                              ? pdfFilterMode === 'smart-invert'
+                                ? 'Smart Invert (Colori foto naturali)'
+                                : 'Inversione Totale Adobe'
                               : 'Scansione originale'}
                           </span>
                         </div>
                         {isNightMode && (
                           <button
                             type="button"
-                            onClick={handleToggleInvertScans}
-                            className="text-[11px] font-bold text-zinc-300 hover:text-white underline decoration-zinc-600 underline-offset-2 flex items-center gap-1 transition-colors active:scale-95 py-0.5 px-1"
+                            onClick={handleToggleFilterMode}
+                            className="text-[11px] font-bold text-zinc-300 hover:text-white underline decoration-zinc-600 underline-offset-2 flex items-center gap-1 transition-colors active:scale-95 py-0.5 px-1 cursor-pointer"
                             title={
-                              invertScansMode
-                                ? 'Disattiva inversione Adobe e mostra i colori originali della foto'
-                                : 'Attiva inversione notturna Adobe (sfondo scuro e testo chiaro)'
+                              pdfFilterMode === 'smart-invert'
+                                ? 'Smart Invert attivo: tocca per inversione totale ad alto contrasto'
+                                : 'Inversione totale attiva: tocca per ripristinare i colori naturali delle foto'
                             }
                           >
-                            {invertScansMode ? 'Mostra foto originale' : 'Applica filtro notte Adobe'}
+                            {pdfFilterMode === 'smart-invert' ? 'Inverti tutto' : 'Attiva Smart Invert'}
                           </button>
                         )}
                       </div>
 
-                      {/* Immagine con filtro notturno Adobe ad alto contrasto */}
+                      {/* Immagine con filtro notturno Smart Invert / Adobe */}
                       <div
                         className={`w-full flex justify-center p-2 rounded-xl transition-all duration-300 ${
-                          isNightMode && invertScansMode ? 'bg-black/95' : 'bg-transparent'
+                          isNightMode ? 'bg-black/95' : 'bg-transparent'
                         }`}
                       >
                         <img
@@ -631,7 +792,7 @@ export const PdfDocumentView: React.FC<PdfDocumentViewProps> = ({
                           alt={`Scansione pagina ${index + 1}`}
                           style={{
                             filter:
-                              isNightMode && invertScansMode
+                              isNightMode && pdfFilterMode === 'full-invert'
                                 ? 'invert(1) hue-rotate(180deg) contrast(1.18) brightness(0.92)'
                                 : 'none',
                           }}
@@ -749,49 +910,53 @@ export const PdfDocumentView: React.FC<PdfDocumentViewProps> = ({
               >
                 {book.imageUrls && book.imageUrls[currentPage] ? (
                   <div className="w-full flex flex-col items-center gap-3">
-                    {/* Badge e controllo rapido Modalità Notte Adobe su foto/scansioni */}
+                    {/* Badge e controllo rapido Modalità Notte Smart Invert su foto/scansioni */}
                     <div className="w-full flex items-center justify-between px-1 text-[11px] select-none">
                       <div className="flex items-center gap-1.5 font-bold">
                         <span
                           className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border text-[10px] font-bold transition-all ${
-                            isNightMode && invertScansMode
-                              ? 'bg-zinc-900 border-zinc-700 text-zinc-200'
+                            isNightMode && pdfFilterMode === 'smart-invert'
+                              ? 'bg-zinc-900 border-[#FFD23F]/40 text-[#FFD23F]'
                               : isNightMode
-                                ? 'bg-zinc-900 border-zinc-700 text-zinc-400'
+                                ? 'bg-zinc-900 border-zinc-700 text-zinc-200'
                                 : 'bg-zinc-100 border-zinc-200 text-zinc-600'
                           }`}
                         >
-                          <Moon
-                            size={11}
-                            className={isNightMode && invertScansMode ? 'fill-current text-white' : 'text-zinc-400'}
-                          />
+                          {isNightMode && pdfFilterMode === 'smart-invert' ? (
+                            <Sparkles size={11} className="text-[#FFD23F]" />
+                          ) : (
+                            <Moon
+                              size={11}
+                              className={isNightMode ? 'fill-current text-white' : 'text-zinc-400'}
+                            />
+                          )}
                           {isNightMode
-                            ? invertScansMode
-                              ? 'Modalità Notte Adobe (Scansione invertita)'
-                              : 'Scansione a colori originali'
+                            ? pdfFilterMode === 'smart-invert'
+                              ? 'Smart Invert (Colori foto naturali)'
+                              : 'Inversione Totale Adobe'
                             : 'Scansione originale'}
                         </span>
                       </div>
                       {isNightMode && (
                         <button
                           type="button"
-                          onClick={handleToggleInvertScans}
-                          className="text-[11px] font-bold text-zinc-300 hover:text-white underline decoration-zinc-600 underline-offset-2 flex items-center gap-1 transition-colors active:scale-95 py-0.5 px-1"
+                          onClick={handleToggleFilterMode}
+                          className="text-[11px] font-bold text-zinc-300 hover:text-white underline decoration-zinc-600 underline-offset-2 flex items-center gap-1 transition-colors active:scale-95 py-0.5 px-1 cursor-pointer"
                           title={
-                            invertScansMode
-                              ? 'Disattiva inversione Adobe e mostra i colori originali della foto'
-                              : 'Attiva inversione notturna Adobe (sfondo scuro e testo chiaro)'
+                            pdfFilterMode === 'smart-invert'
+                              ? 'Smart Invert attivo: tocca per inversione totale ad alto contrasto'
+                              : 'Inversione totale attiva: tocca per ripristinare i colori naturali delle foto'
                           }
                         >
-                          {invertScansMode ? 'Mostra foto originale' : 'Applica filtro notte Adobe'}
+                          {pdfFilterMode === 'smart-invert' ? 'Inverti tutto' : 'Attiva Smart Invert'}
                         </button>
                       )}
                     </div>
 
-                    {/* Immagine con filtro notturno Adobe ad alto contrasto */}
+                    {/* Immagine con filtro notturno Smart Invert / Adobe */}
                     <div
                       className={`w-full flex justify-center p-2 rounded-xl transition-all duration-300 ${
-                        isNightMode && invertScansMode ? 'bg-black/95' : 'bg-transparent'
+                        isNightMode ? 'bg-black/95' : 'bg-transparent'
                       }`}
                     >
                       <img
@@ -799,7 +964,7 @@ export const PdfDocumentView: React.FC<PdfDocumentViewProps> = ({
                         alt={`Scansione pagina ${currentPage + 1}`}
                         style={{
                           filter:
-                            isNightMode && invertScansMode
+                            isNightMode && pdfFilterMode === 'full-invert'
                               ? 'invert(1) hue-rotate(180deg) contrast(1.18) brightness(0.92)'
                               : 'none',
                         }}
@@ -846,12 +1011,14 @@ export const PdfDocumentView: React.FC<PdfDocumentViewProps> = ({
             </div>
           )}
         </div>
-      </main>
+      )}
+    </main>
 
-      {/* ===================== FLOATING BOTTOM NAVIGATION & TOOLBAR ===================== */}
-      <footer className={`shrink-0 z-20 print:hidden flex flex-col shadow-2xl border-t ${
-        isNightMode ? 'bg-black/95 backdrop-blur-md border-zinc-800 text-white' : 'bg-[#1E8C86] text-white border-[#1E8C86]/50'
-      }`}>
+      {/* ===================== FLOATING BOTTOM NAVIGATION & TOOLBAR (NASCATO IN PIENO SCHERMO) ===================== */}
+      {!isFullscreen && (
+        <footer className={`shrink-0 z-20 print:hidden flex flex-col shadow-2xl border-t ${
+          isNightMode ? 'bg-black/95 backdrop-blur-md border-zinc-800 text-white' : 'bg-[#1E8C86] text-white border-[#1E8C86]/50'
+        }`}>
         {/* Barra di Ricerca quando attiva (posizionata subito sopra la barra icone) */}
         {showSearch && (
           <div className={`px-4 sm:px-6 py-3 flex items-center gap-3 z-10 animate-fade-in border-b ${
@@ -907,8 +1074,8 @@ export const PdfDocumentView: React.FC<PdfDocumentViewProps> = ({
                   ? 'border-zinc-800 hover:border-zinc-700 bg-zinc-900 hover:bg-zinc-800 text-white focus-visible:ring-[#2BA8A2]'
                   : 'border-none bg-[#2BA8A2] hover:bg-[#3CC4BD] text-white shadow-xs focus-visible:ring-[#FFD23F]'
               }`}
-              title="Passa al lettore eBook con voce AI"
-              aria-label="Leggi libro con voce AI"
+              title="Passa al lettore eBook con riconoscimento testo e voce AI"
+              aria-label="Leggi libro con riconoscimento testo e voce AI"
             >
               <BookOpen size={18} className="text-white shrink-0 m-0.5 group-hover:scale-105 transition-transform" />
               <span className="text-[11px] sm:text-xs font-bold text-white tracking-tight whitespace-nowrap">
@@ -990,26 +1157,30 @@ export const PdfDocumentView: React.FC<PdfDocumentViewProps> = ({
               </span>
             </button>
 
-            {/* 4b. Controllo rapido Inversione Foto Stile Adobe (visibile quando ci sono scansioni/foto e notte attiva) */}
-            {book.imageUrls && book.imageUrls.length > 0 && isNightMode && (
+            {/* 4b. Controllo rapido Smart Invert / Inversione Totale (visibile in modalità notte attiva) */}
+            {isNightMode && (
               <button
                 type="button"
-                onClick={handleToggleInvertScans}
-                className={`min-w-[66px] sm:min-w-0 sm:flex-none min-h-[50px] flex flex-col sm:flex-row items-center justify-center gap-1.5 sm:gap-2 py-2 sm:py-2.5 px-2.5 sm:px-3.5 rounded-xl border transition-all active:scale-95 group focus-visible:outline-none focus-visible:ring-2 ${
-                  invertScansMode
-                    ? 'border-zinc-700 bg-zinc-800 text-white hover:bg-zinc-700'
-                    : 'border-zinc-800 bg-zinc-900 text-zinc-300 hover:text-white hover:bg-zinc-800'
+                onClick={handleToggleFilterMode}
+                className={`min-w-[70px] sm:min-w-0 sm:flex-none min-h-[50px] flex flex-col sm:flex-row items-center justify-center gap-1.5 sm:gap-2 py-2 sm:py-2.5 px-2.5 sm:px-3.5 rounded-xl border transition-all active:scale-95 group focus-visible:outline-none focus-visible:ring-2 cursor-pointer ${
+                  pdfFilterMode === 'smart-invert'
+                    ? 'border-[#FFD23F]/60 bg-zinc-900 text-[#FFD23F] hover:bg-zinc-800 shadow-xs'
+                    : 'border-zinc-700 bg-zinc-800 text-zinc-300 hover:text-white hover:bg-zinc-700'
                 }`}
                 title={
-                  invertScansMode
-                    ? 'Filtro notte Adobe attivo sulle foto: tocca per vedere i colori originali'
-                    : 'Colori foto originali: tocca per riattivare il filtro notte Adobe'
+                  pdfFilterMode === 'smart-invert'
+                    ? 'Smart Invert attivo: le foto e immagini mantengono i loro colori naturali. Tocca per inversione totale.'
+                    : 'Inversione totale attiva: tocca per attivare Smart Invert con foto a colori naturali.'
                 }
-                aria-label="Filtro foto notte Adobe"
+                aria-label="Filtro Smart Invert PDF"
               >
-                <Sliders size={18} className="text-white shrink-0 m-0.5 group-hover:scale-105 transition-transform" />
-                <span className="text-[11px] sm:text-xs font-bold text-white tracking-tight whitespace-nowrap">
-                  {invertScansMode ? 'Foto: Adobe' : 'Foto: Orig.'}
+                {pdfFilterMode === 'smart-invert' ? (
+                  <Sparkles size={18} className="text-[#FFD23F] shrink-0 m-0.5 group-hover:scale-110 transition-transform" />
+                ) : (
+                  <Sliders size={18} className="text-white shrink-0 m-0.5 group-hover:scale-105 transition-transform" />
+                )}
+                <span className="text-[11px] sm:text-xs font-bold tracking-tight whitespace-nowrap">
+                  {pdfFilterMode === 'smart-invert' ? 'Smart Invert' : 'Inverti Tutto'}
                 </span>
               </button>
             )}
@@ -1193,6 +1364,62 @@ export const PdfDocumentView: React.FC<PdfDocumentViewProps> = ({
           </div>
         </div>
       </footer>
+      )}
+
+      {/* ===================== FLOATING BAR IN PIENO SCHERMO (MINIMALE E NON INVASIVA) ===================== */}
+      {isFullscreen && (
+        <aside
+          role="toolbar"
+          aria-label="Controlli rapidi a pieno schermo"
+          className="fixed bottom-4 left-1/2 -translate-x-1/2 z-30 flex items-center gap-2 animate-fade-in print:hidden max-w-[92vw]"
+        >
+          <div className="bg-black/85 backdrop-blur-md text-white border border-zinc-700/80 rounded-full px-3 py-1.5 shadow-2xl flex items-center gap-2 sm:gap-3 text-xs select-none">
+            {viewMode === 'single' && (
+              <button
+                type="button"
+                disabled={currentPage <= 0}
+                onClick={() => scrollToPage(currentPage - 1)}
+                className="w-7 h-7 rounded-full bg-zinc-800 hover:bg-zinc-700 disabled:opacity-30 disabled:pointer-events-none flex items-center justify-center text-white transition-all active:scale-90 cursor-pointer"
+                aria-label="Pagina precedente"
+                title="Pagina precedente"
+              >
+                <ChevronLeft size={16} />
+              </button>
+            )}
+
+            <span className="font-bold text-white/90 text-xs px-1 whitespace-nowrap">
+              Pagina {currentPage + 1} di {totalPages}
+            </span>
+
+            {viewMode === 'single' && (
+              <button
+                type="button"
+                disabled={currentPage >= totalPages - 1}
+                onClick={() => scrollToPage(currentPage + 1)}
+                className="w-7 h-7 rounded-full bg-zinc-800 hover:bg-zinc-700 disabled:opacity-30 disabled:pointer-events-none flex items-center justify-center text-white transition-all active:scale-90 cursor-pointer"
+                aria-label="Pagina successiva"
+                title="Pagina successiva"
+              >
+                <ChevronRight size={16} />
+              </button>
+            )}
+
+            <div className="w-px h-4 bg-zinc-700" />
+
+            {/* Pulsante per mostrare i controlli in basso */}
+            <button
+              type="button"
+              onClick={() => handleToggleFullscreen()}
+              className="bg-[#FFD23F] hover:bg-[#FFE47A] active:scale-95 text-slate-950 font-black text-[11px] px-2.5 py-1 rounded-full flex items-center gap-1.5 transition-all shadow-accent-glow cursor-pointer whitespace-nowrap"
+              title="Mostra controlli e strumenti in basso"
+              aria-label="Mostra controlli in basso"
+            >
+              <Sliders size={13} className="text-slate-950 stroke-[2.5]" />
+              <span>Mostra controlli</span>
+            </button>
+          </div>
+        </aside>
+      )}
 
       {/* ===================== MODAL: SEGNALIBRI ===================== */}
       <BookmarksModal

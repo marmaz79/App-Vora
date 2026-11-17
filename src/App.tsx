@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
 
 import { Book, User, TtsSettings, ScanSessionData, AppNotification, ContrastThemeMode } from './types';
 import { storageService, DEFAULT_SETTINGS } from './services/storageService';
@@ -19,7 +19,10 @@ import { SplashScreen } from './components/SplashScreen';
 import { LoginScreen } from './components/LoginScreen';
 import { ReadingStatsModal } from './components/ReadingStatsModal';
 import { StatsTab } from './components/StatsTab';
+import { ExpoGoTestModal } from './components/ExpoGoTestModal';
 import { signOutFirebase, subscribeToAuthState, clearGoogleDriveAccessToken } from './services/firebase';
+import { recognizeBookText, needsTextRecognition, RecognitionProgress } from './services/bookTextRecognitionService';
+import { TextRecognitionModal } from './components/TextRecognitionModal';
 
 export function App() {
   const [showSplash, setShowSplash] = useState(true);
@@ -50,6 +53,7 @@ export function App() {
   );
   const [isNotificationsOpen, setIsNotificationsOpen] = useState(false);
   const [isStatsModalOpen, setIsStatsModalOpen] = useState(false);
+  const [isExpoModalOpen, setIsExpoModalOpen] = useState(false);
   const [pdfNightMode, setPdfNightMode] = useState<boolean>(() => {
     try {
       const stored = localStorage.getItem('vora_pdf_night_mode');
@@ -58,6 +62,19 @@ export function App() {
       return false;
     }
   });
+
+  const [ocrBook, setOcrBook] = useState<Book | null>(null);
+  const [ocrProgress, setOcrProgress] = useState<RecognitionProgress | null>(null);
+  const ocrAbortControllerRef = useRef<AbortController | null>(null);
+
+  const handleCancelOcr = useCallback(() => {
+    if (ocrAbortControllerRef.current) {
+      ocrAbortControllerRef.current.abort();
+      ocrAbortControllerRef.current = null;
+    }
+    setOcrBook(null);
+    setOcrProgress(null);
+  }, []);
 
   useEffect(() => {
     const loadedBooks = storageService.getBooks();
@@ -184,10 +201,55 @@ export function App() {
     setBookForOptions(cleanBook);
   }, []);
 
-  // Opzione 1: Apri nel lettore eBook (ReaderView con voce AI)
-  const handleReadBook = useCallback((book: Book) => {
+  // Opzione 1: Apri nel lettore eBook (ReaderView con voce AI) - Attiva riconoscimento testo se necessario
+  const handleReadBook = useCallback(async (book: Book, forceOcr: boolean = false) => {
     setBookForOptions(null);
     const cleanBook = storageService.getSanitizedBook(book);
+
+    // Quando si clicca su "Leggi" / "Leggi libro", attiva il riconoscimento del testo se necessario o richiesto
+    if (forceOcr || needsTextRecognition(cleanBook)) {
+      setOcrBook(cleanBook);
+      setOcrProgress({
+        stage: 'init',
+        current: 0,
+        total: 1,
+        message: 'Avvio riconoscimento testo in corso...',
+        percent: 5,
+      });
+
+      const abortController = new AbortController();
+      ocrAbortControllerRef.current = abortController;
+
+      try {
+        const recognizedBook = await recognizeBookText(
+          cleanBook,
+          (progress) => {
+            setOcrProgress(progress);
+          },
+          abortController.signal
+        );
+
+        setBooks(storageService.getBooks());
+        setOcrBook(null);
+        setOcrProgress(null);
+        ocrAbortControllerRef.current = null;
+
+        // Apri il lettore eBook con il testo autentico appena riconosciuto
+        setActivePdfBook(null);
+        setActiveBook(recognizedBook);
+      } catch (err: any) {
+        setOcrBook(null);
+        setOcrProgress(null);
+        ocrAbortControllerRef.current = null;
+        if (err?.message !== 'Riconoscimento annullato') {
+          console.warn('Errore riconoscimento testo:', err);
+          setActivePdfBook(null);
+          setActiveBook(cleanBook);
+        }
+      }
+      return;
+    }
+
     setLoadingBook(cleanBook);
     setTimeout(() => {
       setActivePdfBook(null);
@@ -378,6 +440,14 @@ export function App() {
             </div>
           )}
 
+      {/* Modale Riconoscimento Testo / OCR all'apertura del lettore */}
+      <TextRecognitionModal
+        isOpen={Boolean(ocrBook)}
+        book={ocrBook}
+        progress={ocrProgress}
+        onCancel={handleCancelOcr}
+      />
+
       {/* Modale con le due opzioni al tocco del libro: Apri in PDF o Leggi libro */}
       {bookForOptions && (
         <BookOpenOptionsModal
@@ -410,6 +480,7 @@ export function App() {
           onUpdateContent={handleUpdateContent}
           onUpdateSettings={handleUpdateSettings}
           onSwitchToPdf={handleOpenInPdf}
+          onTriggerOcr={(b) => handleReadBook(b, true)}
         />
       ) : scanSession ? (
         <ScanResultsPage
@@ -436,6 +507,7 @@ export function App() {
               onOpenProfile={() => handleSelectTab('profile')}
               onOpenNotifications={() => setIsNotificationsOpen(true)}
               onOpenStats={() => handleSelectTab('stats')}
+              onOpenExpoModal={() => setIsExpoModalOpen(true)}
               unreadNotificationsCount={notifications.filter((n) => !n.read).length}
               isDarkMode={isDarkMode}
               onToggleDarkMode={handleToggleDarkMode}
@@ -455,9 +527,17 @@ export function App() {
                 onDeleteBook={handleDeleteBook}
                 onAddBook={handleAddBook}
                 onScanResultsReady={(session) => setScanSession(session)}
-                hideFab={showSplash}
-                onOpenScan={() => handleSelectTab('scan')}
-                onOpenStats={() => handleSelectTab('stats')}
+                onOpenScan={() => {
+                  setActiveBook(null);
+                  setActivePdfBook(null);
+                  setScanSession(null);
+                  setBookForOptions(null);
+                  setIsScanModalOpen(false);
+                  handleSelectTab('scan');
+                  try {
+                    window.scrollTo({ top: 0, behavior: 'instant' as any });
+                  } catch {}
+                }}
               />
             )}
 
@@ -499,6 +579,7 @@ export function App() {
                 onOpenProfile={() => handleSelectTab('profile')}
                 onOpenLogin={() => setShowLogin(true)}
                 onLogout={handleLogout}
+                onOpenExpoModal={() => setIsExpoModalOpen(true)}
               />
             )}
 
@@ -557,6 +638,12 @@ export function App() {
             onClose={() => setIsStatsModalOpen(false)}
             books={books}
             onOpenBook={handleReadBook}
+          />
+
+          {/* Modale Test su Dispositivo Reale & Expo Go */}
+          <ExpoGoTestModal
+            isOpen={isExpoModalOpen}
+            onClose={() => setIsExpoModalOpen(false)}
           />
         </>
       )}

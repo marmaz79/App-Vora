@@ -24,7 +24,10 @@ import { pdfOcrService } from '../services/pdfOcrService';
 import { storageService } from '../services/storageService';
 import { ScanProgressCircle } from './ScanProgressCircle';
 import { CamScannerEditor } from './CamScannerEditor';
-import { CamScannerDocumentGrid } from './CamScannerDocumentGrid';
+import { CamScannerDocumentGrid, ScannedPageItem } from './CamScannerDocumentGrid';
+import { opencvService, QuadCorners, CamScannerFilterType } from '../services/opencvService';
+import { createPdfFromImages } from '../services/pdfGenerator';
+import { pdfStorage } from '../services/pdfStorage';
 
 interface CameraScannerProps {
   onScanResultsReady: (session: ScanSessionData) => void;
@@ -41,13 +44,14 @@ export const CameraScanner: React.FC<CameraScannerProps> = ({
 }) => {
   const [stream, setStream] = useState<MediaStream | null>(null);
   const [cameraActive, setCameraActive] = useState(false);
+  const [isStartingCamera, setIsStartingCamera] = useState<boolean>(autoStart);
   const [cameraError, setCameraError] = useState<string | null>(null);
   const [rawImageForEditing, setRawImageForEditing] = useState<File | null>(null);
-  const [scannedPagesList, setScannedPagesList] = useState<
-    Array<{ file: File; url: string; pageNumber: number }>
-  >([]);
+  const [scannedPagesList, setScannedPagesList] = useState<ScannedPageItem[]>([]);
   const [showDocGrid, setShowDocGrid] = useState(false);
   const [editingPageIndex, setEditingPageIndex] = useState<number | null>(null);
+  const [isProcessingCam, setIsProcessingCam] = useState<boolean>(false);
+  const [processingMessage, setProcessingMessage] = useState<string>('');
   const [customDocTitle, setCustomDocTitle] = useState(() => {
     const now = new Date();
     const dateStr = now.toLocaleDateString('it-IT');
@@ -92,6 +96,7 @@ export const CameraScanner: React.FC<CameraScannerProps> = ({
       videoRef.current.srcObject = null;
     }
     setCameraActive(false);
+    setIsStartingCamera(false);
   }, []);
 
   // Check if multiple camera devices exist
@@ -121,6 +126,7 @@ export const CameraScanner: React.FC<CameraScannerProps> = ({
   const startCamera = useCallback(
     async (mode: 'environment' | 'user' = facingMode) => {
       setCameraError(null);
+      setIsStartingCamera(true);
 
       // Clean up previous stream
       if (streamRef.current) {
@@ -129,6 +135,7 @@ export const CameraScanner: React.FC<CameraScannerProps> = ({
       }
 
       if (!navigator?.mediaDevices?.getUserMedia) {
+        setIsStartingCamera(false);
         setCameraError(
           'La fotocamera live non è accessibile direttamente. Tocca il pulsante sotto per scattare una foto con la fotocamera del dispositivo.'
         );
@@ -169,6 +176,7 @@ export const CameraScanner: React.FC<CameraScannerProps> = ({
           streamRef.current = mediaStream;
           setStream(mediaStream);
           setCameraActive(true);
+          setIsStartingCamera(false);
 
           if (videoRef.current) {
             videoRef.current.srcObject = mediaStream;
@@ -181,9 +189,12 @@ export const CameraScanner: React.FC<CameraScannerProps> = ({
             const caps = (videoTrack.getCapabilities as any)();
             setHasTorch(Boolean(caps && caps.torch));
           }
+        } else {
+          setIsStartingCamera(false);
         }
       } catch (err: any) {
         console.warn('Impossibile accedere alla fotocamera live:', err);
+        setIsStartingCamera(false);
         let msg =
           'Impossibile avviare la fotocamera live. Verifica i permessi nel browser oppure usa la fotocamera di sistema.';
         if (err?.name === 'NotAllowedError' || err?.name === 'PermissionDeniedError') {
@@ -286,18 +297,79 @@ export const CameraScanner: React.FC<CameraScannerProps> = ({
   };
 
   // Aggiungi una pagina allo scatto multiplo
-  const handleAddPageToBatch = (processedFile: File, processedUrl: string) => {
+  const handleAddPageToBatch = (
+    processedFile: File,
+    processedUrl: string,
+    meta?: {
+      corners?: QuadCorners;
+      rotation?: number;
+      filter?: CamScannerFilterType;
+      originalFile?: File;
+    }
+  ) => {
     setScannedPagesList((prev) => [
       ...prev,
       {
         file: processedFile,
         url: processedUrl,
         pageNumber: prev.length + 1,
+        originalFile: meta?.originalFile,
+        corners: meta?.corners,
+        rotation: meta?.rotation,
+        filter: meta?.filter,
       },
     ]);
     setRawImageForEditing(null);
     if (!cameraActive) {
       startCamera(facingMode);
+    }
+  };
+
+  // Elaborazione automatica batch per caricamenti multipli da galleria o fotocamera
+  const handleBatchImageFiles = async (filesList: FileList | File[]) => {
+    const files = Array.from(filesList).filter((f) => {
+      const ext = (f.name.split('.').pop() || '').toLowerCase();
+      return (
+        ['png', 'jpg', 'jpeg', 'webp', 'bmp', 'tiff'].includes(ext) ||
+        f.type.startsWith('image/')
+      );
+    });
+    if (files.length === 0) return;
+
+    setIsProcessingCam(true);
+    setProcessingMessage(
+      `Elaborazione automatica stile CamScanner di ${files.length} ${files.length === 1 ? 'foto' : 'foto'}...`
+    );
+
+    try {
+      const results = await opencvService.processDocumentImagesBatch(files, {
+        maxLongSide: 2000,
+        filter: 'magic_color',
+        onProgress: (curr, tot) => {
+          setProcessingMessage(
+            `Ottimizzazione CamScanner (${curr}/${tot}): rilevamento bordi, rimozione ombre e Magic Color...`
+          );
+        },
+      });
+
+      const newPages: ScannedPageItem[] = results.map((r, i) => ({
+        file: r.processedFile,
+        url: r.processedUrl,
+        pageNumber: scannedPagesList.length + i + 1,
+        originalFile: r.originalFile,
+        corners: r.corners,
+        rotation: r.rotation,
+        filter: r.filter,
+      }));
+
+      setScannedPagesList((prev) => [...prev, ...newPages]);
+      setShowDocGrid(true);
+    } catch (err: any) {
+      console.error('Errore elaborazione immagini batch:', err);
+      setCameraError('Errore durante l\'elaborazione automatica delle foto.');
+    } finally {
+      setIsProcessingCam(false);
+      setProcessingMessage('');
     }
   };
 
@@ -346,13 +418,13 @@ export const CameraScanner: React.FC<CameraScannerProps> = ({
     const page = scannedPagesList[index];
     if (page) {
       setEditingPageIndex(index);
-      setRawImageForEditing(page.file);
+      setRawImageForEditing(page.originalFile || page.file);
     }
   };
 
   // Extract OCR in Word mode from the grid
   const handleOcrExtractWord = async (
-    pagesToProcess: Array<{ file: File; url: string; pageNumber: number }>,
+    pagesToProcess: ScannedPageItem[],
     titleName: string
   ) => {
     if (!pagesToProcess || pagesToProcess.length === 0) return;
@@ -424,9 +496,9 @@ export const CameraScanner: React.FC<CameraScannerProps> = ({
     }
   };
 
-  // Continua: Salva tutte le pagine acquisite come libro PDF nella libreria
+  // Continua: Salva tutte le pagine acquisite come libro PDF nella libreria (senza OCR, solo immagini pulite)
   const handleFinalizePdfBook = async (
-    pagesToSave: Array<{ file: File; url: string; pageNumber: number }>,
+    pagesToSave: ScannedPageItem[],
     docTitleOverride?: string
   ) => {
     if (!pagesToSave || pagesToSave.length === 0) return;
@@ -441,21 +513,15 @@ export const CameraScanner: React.FC<CameraScannerProps> = ({
 
     setOcrProgress({
       status: 'init',
-      progress: 0.15,
-      message: `Creazione libro PDF in corso (${pagesToSave.length} ${pagesToSave.length === 1 ? 'pagina' : 'pagine'})...`,
+      progress: 0.25,
+      message: `Creazione PDF ottimizzato (${pagesToSave.length} ${pagesToSave.length === 1 ? 'pagina' : 'pagine'})...`,
     });
 
-    const extractedPages: string[] = pagesToSave.map(
-      (_, i) => `Pagina ${i + 1} del documento PDF scansionato`
-    );
-    const imageUrls: string[] = pagesToSave.map((p) => p.url);
-
     try {
-      setOcrProgress({
-        status: 'completed',
-        progress: 1,
-        message: 'Libro salvato nella libreria in PDF!',
-      });
+      // 1. Crea il PDF standard reale dalle immagini pulite
+      const pdfBlob = await createPdfFromImages(
+        pagesToSave.map((p) => ({ blob: p.file }))
+      );
 
       const now = new Date();
       const dateStr = now.toLocaleDateString('it-IT');
@@ -466,23 +532,39 @@ export const CameraScanner: React.FC<CameraScannerProps> = ({
           ? `Scansione ${dateStr} ore ${timeStr}`
           : `Libro PDF (${pagesToSave.length} pag.) ${dateStr}`);
 
-      const totalSize = pagesToSave.reduce((acc, p) => acc + (p.file.size || 150000), 0);
-
       const uniqueSuffix = Math.random().toString(36).substring(2, 8);
+      const bookId = `scan-pdf-${Date.now()}-${uniqueSuffix}`;
+
+      // 2. Salva in IndexedDB per la visualizzazione e il download immediato
+      await pdfStorage.savePdfBlob(bookId, pdfBlob);
+      const pdfUrl = URL.createObjectURL(pdfBlob);
+
+      const extractedPages: string[] = pagesToSave.map(
+        (_, i) => `Pagina ${i + 1} del documento PDF scansionato`
+      );
+      const imageUrls: string[] = pagesToSave.map((p) => p.url);
+
+      setOcrProgress({
+        status: 'completed',
+        progress: 1,
+        message: 'Libro PDF salvato con successo nella libreria!',
+      });
+
       const newBook: Book = {
-        book_id: `scan-pdf-${Date.now()}-${uniqueSuffix}`,
+        book_id: bookId,
         owner_id: 'local-user',
         title,
         author: 'Scanner Vora',
         file_type: 'pdf', // Salva il libro nella libreria in PDF!
         source: 'scan',
-        size: totalSize,
+        size: pdfBlob.size,
         pages: extractedPages.length > 0 ? extractedPages : ['Documento PDF scansionato pronto per la lettura.'],
         currentPage: 0,
         created_at: now.toISOString(),
-        ocr_engine: 'Vora OCR',
+        ocr_engine: 'CamScanner Ottimizzato (Senza OCR)',
         coverColor: '#FFFFFF',
         imageUrls: imageUrls,
+        pdfUrl: pdfUrl,
       };
 
       if (onAddBook) {
@@ -540,16 +622,17 @@ export const CameraScanner: React.FC<CameraScannerProps> = ({
     }
   };
 
-  // Capture current video frame from live camera
-  const captureFromVideo = () => {
+  // Capture current video frame from live camera with automated CamScanner pipeline
+  const captureFromVideo = async () => {
     const video = videoRef.current;
     if (!video || !cameraActive) {
-      // If camera stream not active, trigger native camera
       nativeCameraInputRef.current?.click();
       return;
     }
 
     setIsCapturing(true);
+    setIsProcessingCam(true);
+    setProcessingMessage('Ottimizzazione automatica: rilevamento bordi e Magic Color...');
 
     try {
       const canvas = document.createElement('canvas');
@@ -561,52 +644,84 @@ export const CameraScanner: React.FC<CameraScannerProps> = ({
       const ctx = canvas.getContext('2d');
       if (ctx) {
         ctx.drawImage(video, 0, 0, w, h);
-        canvas.toBlob(
-          (blob) => {
-            setIsCapturing(false);
-            if (blob) {
-              const file = new File([blob], `scansione-camera-${Date.now()}.jpg`, {
-                type: 'image/jpeg',
-              });
-              // Apri subito l'editor CamScanner per ritaglio e pulizia prima dell'OCR
-              setRawImageForEditing(file);
-            } else {
-              setCameraError('Impossibile acquisire il fotogramma della fotocamera.');
-            }
-          },
-          'image/jpeg',
-          0.94
+        const blob = await new Promise<Blob | null>((resolve) =>
+          canvas.toBlob((b) => resolve(b), 'image/jpeg', 0.94)
         );
+        if (blob) {
+          const file = new File([blob], `scansione-camera-${Date.now()}.jpg`, {
+            type: 'image/jpeg',
+          });
+
+          // Pipeline automatica stile CamScanner (ridimensiona max 2000px, raddrizzamento, warpPerspective, Magic Color)
+          const result = await opencvService.processDocumentImage(file, {
+            maxLongSide: 2000,
+            filter: 'magic_color',
+          });
+
+          const newPage: ScannedPageItem = {
+            file: result.processedFile,
+            url: result.processedUrl,
+            pageNumber: scannedPagesList.length + 1,
+            originalFile: result.originalFile,
+            corners: result.corners,
+            rotation: result.rotation,
+            filter: result.filter,
+          };
+
+          setScannedPagesList((prev) => [...prev, newPage]);
+
+          if (!multiShotMode) {
+            // In modalità scatto singolo, apri la griglia documento con la pagina pronta
+            setShowDocGrid(true);
+          }
+        } else {
+          setCameraError('Impossibile acquisire il fotogramma della fotocamera.');
+        }
       } else {
-        setIsCapturing(false);
         setCameraError('Errore durante la creazione del fotogramma.');
       }
     } catch (e: any) {
-      setIsCapturing(false);
-      console.error('Errore cattura video:', e);
+      console.error('Errore cattura e ottimizzazione video:', e);
       nativeCameraInputRef.current?.click();
+    } finally {
+      setIsCapturing(false);
+      setIsProcessingCam(false);
+      setProcessingMessage('');
     }
   };
 
   return (
     <div className="flex flex-col gap-3 w-full animate-fade-in select-none">
-      {/* Loading state with ScanProgressCircle */}
-      {ocrLoading && (
+      {/* Loading state with ScanProgressCircle or isProcessingCam */}
+      {(ocrLoading || isProcessingCam) && (
         <div className="bg-black border border-zinc-800 rounded-3xl p-6 shadow-2xl flex flex-col items-center justify-center min-h-[380px]">
-          <ScanProgressCircle
-            progress={ocrProgress.progress}
-            status={ocrProgress.status}
-            message={ocrProgress.message || 'Scansione ottica OCR in corso con Tesseract...'}
-            engine="Tesseract OCR (Locale)"
-            fileName={activeFileName}
-            size={170}
-            strokeWidth={12}
-          />
+          {isProcessingCam ? (
+            <div className="flex flex-col items-center justify-center gap-4 text-center max-w-sm">
+              <div className="relative w-20 h-20 flex items-center justify-center">
+                <div className="w-20 h-20 rounded-full border-4 border-[#FFD23F]/20 border-t-[#FFD23F] animate-spin" />
+                <Sparkles size={28} className="text-[#FFD23F] absolute animate-pulse" />
+              </div>
+              <h3 className="text-base font-bold text-white">Scanner CamScanner in corso...</h3>
+              <p className="text-xs text-zinc-400 font-medium leading-relaxed">
+                {processingMessage || 'Rilevamento automatico documento con OpenCV, correzione prospettiva e Magic Color (rimozione ombre).'}
+              </p>
+            </div>
+          ) : (
+            <ScanProgressCircle
+              progress={ocrProgress.progress}
+              status={ocrProgress.status}
+              message={ocrProgress.message || 'Scansione ottica OCR in corso con Tesseract...'}
+              engine="Tesseract OCR (Locale)"
+              fileName={activeFileName}
+              size={170}
+              strokeWidth={12}
+            />
+          )}
         </div>
       )}
 
       {/* Camera Live Viewfinder & Controls */}
-      {!ocrLoading && (
+      {!ocrLoading && !isProcessingCam && (
         <div className="flex flex-col gap-3">
           {/* Selettore Modalità: Scatto Singolo / Scatti Multipli (Libro PDF) */}
           <div className="flex items-center justify-center p-1 bg-black/40 rounded-2xl max-w-sm mx-auto w-full shadow-none border border-zinc-800">
@@ -741,8 +856,22 @@ export const CameraScanner: React.FC<CameraScannerProps> = ({
               </div>
             </div>
 
-            {/* Error or Inactive Camera Fallback message */}
-            {!cameraActive && (
+            {/* Camera Initializing Overlay (seamless direct opening) */}
+            {isStartingCamera && !cameraActive && (
+              <div className="absolute inset-0 flex flex-col items-center justify-center p-6 text-center bg-black/95 z-20 animate-fade-in">
+                <div className="relative w-16 h-16 flex items-center justify-center mb-3">
+                  <div className="w-16 h-16 rounded-full border-3 border-[#FFD23F]/30 border-t-[#FFD23F] animate-spin" />
+                  <Camera size={26} className="text-[#FFD23F] absolute animate-pulse" />
+                </div>
+                <h3 className="text-base font-bold text-white mb-1">
+                  Apertura fotocamera in corso...
+                </h3>
+                <p className="text-xs text-zinc-400">Inizializzazione sensore ottico</p>
+              </div>
+            )}
+
+            {/* Error or Inactive Camera Fallback message (only shown when not starting) */}
+            {!cameraActive && !isStartingCamera && (
               <div className="absolute inset-0 flex flex-col items-center justify-center p-6 text-center bg-black/90 backdrop-blur-sm z-20">
                 <div className="w-16 h-16 rounded-2xl bg-white/10 text-white flex items-center justify-center mb-3">
                   <Camera size={32} className="text-white" />
@@ -899,10 +1028,11 @@ export const CameraScanner: React.FC<CameraScannerProps> = ({
         type="file"
         accept="image/*"
         capture="environment"
+        multiple
         onChange={(e) => {
           const files = e.target.files;
           if (files && files.length > 0) {
-            setRawImageForEditing(files[0]);
+            handleBatchImageFiles(files);
           }
           e.target.value = '';
         }}
@@ -912,10 +1042,11 @@ export const CameraScanner: React.FC<CameraScannerProps> = ({
         ref={galleryInputRef}
         type="file"
         accept="image/*,.png,.jpg,.jpeg,.webp,.bmp"
+        multiple
         onChange={(e) => {
           const files = e.target.files;
           if (files && files.length > 0) {
-            setRawImageForEditing(files[0]);
+            handleBatchImageFiles(files);
           }
           e.target.value = '';
         }}
@@ -947,14 +1078,27 @@ export const CameraScanner: React.FC<CameraScannerProps> = ({
               ? scannedPagesList.length
               : scannedPagesList.length + 1
           }
-          onAddPage={(processedFile, processedUrl) => {
+          initialCorners={
+            editingPageIndex !== null ? scannedPagesList[editingPageIndex]?.corners : undefined
+          }
+          initialRotation={
+            editingPageIndex !== null ? scannedPagesList[editingPageIndex]?.rotation : undefined
+          }
+          initialFilter={
+            editingPageIndex !== null ? scannedPagesList[editingPageIndex]?.filter : undefined
+          }
+          onAddPage={(processedFile, processedUrl, meta) => {
             if (editingPageIndex !== null) {
               setScannedPagesList((prev) => {
                 const updated = [...prev];
                 updated[editingPageIndex] = {
+                  ...updated[editingPageIndex],
                   file: processedFile,
                   url: processedUrl,
-                  pageNumber: editingPageIndex + 1,
+                  originalFile: rawImageForEditing,
+                  corners: meta?.corners || updated[editingPageIndex]?.corners,
+                  rotation: meta?.rotation ?? updated[editingPageIndex]?.rotation,
+                  filter: meta?.filter || updated[editingPageIndex]?.filter,
                 };
                 return updated;
               });
@@ -962,15 +1106,26 @@ export const CameraScanner: React.FC<CameraScannerProps> = ({
               setRawImageForEditing(null);
               setShowDocGrid(true);
             } else {
-              handleAddPageToBatch(processedFile, processedUrl);
+              handleAddPageToBatch(processedFile, processedUrl, {
+                ...meta,
+                originalFile: rawImageForEditing,
+              });
             }
           }}
-          onContinueSavePdf={(processedFile, processedUrl) => {
+          onContinueSavePdf={(processedFile, processedUrl, meta) => {
             const allPages =
               editingPageIndex !== null
                 ? scannedPagesList.map((p, idx) =>
                     idx === editingPageIndex
-                      ? { file: processedFile, url: processedUrl, pageNumber: idx + 1 }
+                      ? {
+                          ...p,
+                          file: processedFile,
+                          url: processedUrl,
+                          originalFile: rawImageForEditing,
+                          corners: meta?.corners || p.corners,
+                          rotation: meta?.rotation ?? p.rotation,
+                          filter: meta?.filter || p.filter,
+                        }
                       : p
                   )
                 : [
@@ -979,16 +1134,28 @@ export const CameraScanner: React.FC<CameraScannerProps> = ({
                       file: processedFile,
                       url: processedUrl,
                       pageNumber: scannedPagesList.length + 1,
+                      originalFile: rawImageForEditing,
+                      corners: meta?.corners,
+                      rotation: meta?.rotation,
+                      filter: meta?.filter,
                     },
                   ];
             handleFinalizePdfBook(allPages, customDocTitle);
           }}
-          onConfirm={(processedFile, processedUrl) => {
+          onConfirm={(processedFile, processedUrl, meta) => {
             const allPages =
               editingPageIndex !== null
                 ? scannedPagesList.map((p, idx) =>
                     idx === editingPageIndex
-                      ? { file: processedFile, url: processedUrl, pageNumber: idx + 1 }
+                      ? {
+                          ...p,
+                          file: processedFile,
+                          url: processedUrl,
+                          originalFile: rawImageForEditing,
+                          corners: meta?.corners || p.corners,
+                          rotation: meta?.rotation ?? p.rotation,
+                          filter: meta?.filter || p.filter,
+                        }
                       : p
                   )
                 : [
@@ -997,6 +1164,10 @@ export const CameraScanner: React.FC<CameraScannerProps> = ({
                       file: processedFile,
                       url: processedUrl,
                       pageNumber: scannedPagesList.length + 1,
+                      originalFile: rawImageForEditing,
+                      corners: meta?.corners,
+                      rotation: meta?.rotation,
+                      filter: meta?.filter,
                     },
                   ];
             handleFinalizePdfBook(allPages, customDocTitle);

@@ -9,6 +9,7 @@ import {
   signInAnonymously,
 } from 'firebase/auth';
 import {
+  initializeFirestore,
   getFirestore,
   doc,
   getDocFromServer,
@@ -25,10 +26,21 @@ import { User, Book } from '../types';
 // Initialize Firebase App
 export const app = initializeApp(firebaseConfig);
 
-// Initialize Firestore with specific database ID (if configured)
-export const db = (firebaseConfig as any).firestoreDatabaseId
-  ? getFirestore(app, (firebaseConfig as any).firestoreDatabaseId)
-  : getFirestore(app);
+// Initialize Firestore with specific database ID and robust long polling for mobile/proxy networks
+const firestoreDbId = (firebaseConfig as any).firestoreDatabaseId;
+
+function initFirestoreInstance() {
+  try {
+    return initializeFirestore(app, {
+      experimentalForceLongPolling: true,
+      ignoreUndefinedProperties: true,
+    }, firestoreDbId);
+  } catch {
+    return firestoreDbId ? getFirestore(app, firestoreDbId) : getFirestore(app);
+  }
+}
+
+export const db = initFirestoreInstance();
 
 // Initialize Firebase Auth
 export const auth = getAuth(app);
@@ -131,13 +143,21 @@ export function handleFirestoreError(
 
 // Connection Validation on Boot (CRITICAL CONSTRAINT from Skill)
 export async function testConnection(): Promise<boolean> {
+  // If the browser reports offline, avoid triggering network error and operate in local mode
+  if (typeof navigator !== 'undefined' && !navigator.onLine) {
+    console.info('Firebase Firestore: Dispositivo in modalità offline, archivio locale attivo.');
+    return false;
+  }
   try {
     await getDocFromServer(doc(db, 'test', 'connection'));
     console.info('Firebase Firestore connection verified.');
     return true;
-  } catch (error) {
-    if (error instanceof Error && error.message.includes('the client is offline')) {
-      console.warn('Firebase client appears to be offline. Verify network or Firebase configuration.');
+  } catch (error: any) {
+    if (
+      error?.code === 'unavailable' ||
+      (error instanceof Error && (error.message.includes('unavailable') || error.message.includes('the client is offline')))
+    ) {
+      console.warn('Firebase backend in modalità offline temporanea (rete mobile o proxy). I dati sono sincronizzati localmente.');
     } else {
       // Permission-denied on /test/connection is normal when read-only or empty
       console.info('Firebase initialized and responsive.');
@@ -146,8 +166,14 @@ export async function testConnection(): Promise<boolean> {
   }
 }
 
-// Execute connection test on module evaluation
-testConnection().catch(() => {});
+// Execute connection test after initial boot
+if (typeof window !== 'undefined') {
+  setTimeout(() => {
+    testConnection().catch(() => {});
+  }, 300);
+} else {
+  testConnection().catch(() => {});
+}
 
 // Helper to convert FirebaseUser to App User model
 export function mapFirebaseUserToAppUser(

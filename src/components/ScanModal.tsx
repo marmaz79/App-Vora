@@ -33,6 +33,9 @@ import { ScanProgressCircle } from './ScanProgressCircle';
 import { pdfOcrService } from '../services/pdfOcrService';
 import { CameraScanner } from './CameraScanner';
 import { CamScannerEditor } from './CamScannerEditor';
+import { opencvService } from '../services/opencvService';
+import { createPdfFromImages } from '../services/pdfGenerator';
+import { pdfStorage } from '../services/pdfStorage';
 
 interface ScanModalProps {
   isOpen: boolean;
@@ -226,10 +229,32 @@ export const ScanModal: React.FC<ScanModalProps> = ({
     }
   };
 
+  // Elaborazione automatica delle immagini con pipeline CamScanner
+  const handleIncomingImages = async (files: FileList | File[]) => {
+    const list = Array.from(files);
+    if (list.length === 0) return;
+    setLoading(true);
+    setStatus('Elaborazione automatica CamScanner: rilevamento bordi, correzione prospettiva e Magic Color...');
+    try {
+      const results = await opencvService.processDocumentImagesBatch(list, {
+        maxLongSide: 2000,
+        filter: 'magic_color',
+      });
+      for (const r of results) {
+        handleImageFile(r.processedFile, r.processedUrl);
+      }
+    } catch (e) {
+      console.warn('Errore auto-processing in ScanModal:', e);
+      handleImageFile(list[0]);
+    } finally {
+      setLoading(false);
+    }
+  };
+
   const handleCameraChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     const files = e.target.files;
     if (files && files.length > 0) {
-      setRawImageForEditing(files[0]);
+      handleIncomingImages(files);
     }
     e.target.value = '';
   };
@@ -237,7 +262,7 @@ export const ScanModal: React.FC<ScanModalProps> = ({
   const handleGalleryChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     const files = e.target.files;
     if (files && files.length > 0) {
-      setRawImageForEditing(files[0]);
+      handleIncomingImages(files);
     }
     e.target.value = '';
   };
@@ -617,6 +642,7 @@ export const ScanModal: React.FC<ScanModalProps> = ({
           type="file"
           accept="image/*"
           capture="environment"
+          multiple
           onChange={handleCameraChange}
           className="hidden"
         />
@@ -624,6 +650,7 @@ export const ScanModal: React.FC<ScanModalProps> = ({
           ref={fileInputGalleryRef}
           type="file"
           accept="image/*,.png,.jpg,.jpeg,.webp,.bmp"
+          multiple
           onChange={handleGalleryChange}
           className="hidden"
         />

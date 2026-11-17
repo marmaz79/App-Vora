@@ -1,6 +1,7 @@
 import { Book, User, TtsSettings, AppNotification, Bookmark, BookReadingStat } from '../types';
 import { fileParser } from './fileParser';
 import { saveBookToCloud, deleteBookFromCloud, loadBooksFromCloud, syncAllBooksToCloud } from './firebase';
+import { pdfStorage } from './pdfStorage';
 
 const BOOKS_KEY = 'vora_books_v1';
 const USER_KEY = 'vora_user_v1';
@@ -320,6 +321,7 @@ export const storageService = {
   },
 
   deleteBook(bookId: string) {
+    pdfStorage.deletePdfBlob(bookId).catch(() => {});
     const books = this.getBooks();
     const updated = books.filter(b => b.book_id !== bookId);
     this.saveBooks(updated);
@@ -353,6 +355,20 @@ export const storageService = {
       if (user?.user_id) {
         saveBookToCloud(user.user_id, targetBook).catch(() => {});
       }
+    }
+
+    return updated;
+  },
+
+  updateBook(updatedBook: Book) {
+    const books = this.getBooks();
+    const updated = books.map(b => (b.book_id === updatedBook.book_id ? updatedBook : b));
+    this.saveBooks(updated);
+
+    // Sync book to cloud
+    const user = this.getUser();
+    if (user?.user_id) {
+      saveBookToCloud(user.user_id, updatedBook).catch(() => {});
     }
 
     return updated;

@@ -15,6 +15,8 @@ import {
   X,
   Gauge,
   Music,
+  Smartphone,
+  QrCode,
 } from 'lucide-react';
 
 interface SettingsTabProps {
@@ -25,6 +27,7 @@ interface SettingsTabProps {
   onOpenProfile?: () => void;
   onOpenLogin?: () => void;
   onLogout?: () => void;
+  onOpenExpoModal?: () => void;
 }
 
 interface ContrastOption {
@@ -91,6 +94,7 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
   onOpenProfile,
   onOpenLogin,
   onLogout,
+  onOpenExpoModal,
 }) => {
   const [allVoices, setAllVoices] = useState<VoiceOption[]>([]);
   const [voiceTab, setVoiceTab] = useState<'ai' | 'system'>('ai');
@@ -395,6 +399,35 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
           </div>
           <ChevronRight size={20} className="text-[#2BA8A2] dark:text-white group-hover:translate-x-0.5 transition-transform shrink-0" />
         </div>
+
+        {/* ROW 8: TEST SU DISPOSITIVO REALE & EXPO GO */}
+        {onOpenExpoModal && (
+          <div
+            role="button"
+            tabIndex={0}
+            onClick={onOpenExpoModal}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' || e.key === ' ') onOpenExpoModal();
+            }}
+            className="py-3.5 px-2 flex items-center justify-between gap-4 cursor-pointer hover:bg-[#E8F6F5] dark:hover:bg-white/10 rounded-2xl active:scale-[0.99] transition-all group border-t border-slate-200/60 dark:border-white/10"
+          >
+            <div className="min-w-0 flex-1">
+              <h2 className="text-base font-extrabold text-slate-900 dark:text-white tracking-tight mb-1 group-hover:text-[#1E8C86] dark:group-hover:text-[#FFD23F] transition-colors flex items-center gap-1.5">
+                <Smartphone size={18} className="text-[#FFD23F] shrink-0" />
+                <span>Test su dispositivo reale & Expo Go</span>
+              </h2>
+              <p className="text-xs sm:text-[13px] text-slate-500 dark:text-white/80 font-medium leading-relaxed mb-2 max-w-xl">
+                Testa l'applicazione sul tuo smartphone reale tramite codice QR o avvia il container nativo Expo Go.
+              </p>
+              {/* Badge */}
+              <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-[#FFF8E7] dark:bg-transparent border border-[#FFD23F] text-xs font-black text-slate-950 dark:text-white shadow-xs">
+                <QrCode size={13} className="text-[#1E8C86] dark:text-[#FFD23F]" />
+                <span>Integrazione Expo Go & QR Code</span>
+              </div>
+            </div>
+            <ChevronRight size={20} className="text-[#2BA8A2] dark:text-white group-hover:translate-x-0.5 transition-transform shrink-0" />
+          </div>
+        )}
       </div>
 
       {/* ============================================================== */}

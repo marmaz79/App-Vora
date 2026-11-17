@@ -20,11 +20,16 @@ import {
   Eye,
   CheckCircle,
 } from 'lucide-react';
+import { QuadCorners, CamScannerFilterType } from '../services/opencvService';
 
 export interface ScannedPageItem {
   file: File;
   url: string;
   pageNumber: number;
+  originalFile?: File;
+  corners?: QuadCorners;
+  rotation?: number;
+  filter?: CamScannerFilterType;
 }
 
 interface CamScannerDocumentGridProps {
