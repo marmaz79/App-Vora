@@ -299,6 +299,9 @@ export const ExpoGoTestModal: React.FC<ExpoGoTestModalProps> = ({ isOpen, onClos
                 <p className="text-white/85 text-[11px] mt-0.5 leading-relaxed">
                   L'app <strong>Expo Go</strong> non è un browser web: richiede un server Metro locale avviato con <code>npx expo start</code>, che genera un indirizzo <code>exp://</code>.
                 </p>
+                <p className="text-white/85 text-[11px] mt-1.5 leading-relaxed">
+                  Il wrapper nativo carica l'app web <strong>in esecuzione sul tuo computer</strong> (porta 3000): lascia aperto anche <code>npm run dev</code> nella cartella principale.
+                </p>
               </div>
             </div>
 
@@ -344,6 +347,30 @@ export const ExpoGoTestModal: React.FC<ExpoGoTestModalProps> = ({ isOpen, onClos
                 </span>
                 <p className="text-white/90">
                   Inquadra il QR Code stampato nel terminale con l'app <strong>Expo Go</strong> (su Android) o con la <strong>Fotocamera</strong> (su iPhone).
+                  Se il telefono non riesce a connettersi alla rete locale, riavvia con <code>npm run start:tunnel</code>.
+                </p>
+              </div>
+            </div>
+
+            {/* Box diagnostica errori Expo Go */}
+            <div className="p-3 bg-transparent border-2 border-[#FFD23F] rounded-2xl flex items-start gap-2.5">
+              <AlertTriangle size={19} className="text-[#FFD23F] shrink-0 mt-0.5" />
+              <div className="flex-1 text-[11px] text-white/85 leading-relaxed">
+                <span className="font-bold text-[#FFD23F] block mb-0.5">
+                  Se Expo Go rifiuta il progetto dopo la scansione:
+                </span>
+                <p>
+                  "Project is incompatible with this version of Expo Go" significa che la versione
+                  dell'SDK Expo del progetto e quella installata sul telefono non coincidono: ogni
+                  build di Expo Go supporta un solo SDK. Questo wrapper usa l'SDK 58, quello attuale
+                  del Play Store; su iPhone l'App Store si ferma all'SDK 54 e serve una build via
+                  TestFlight (<code>eas go</code>).
+                </p>
+                <p className="mt-1.5">
+                  Se invece dice che <strong>l'app è privata</strong> o chiede di accedere: il QR deve
+                  essere quello stampato da <code>npx expo start</code> (non il link web di questa
+                  scheda), ed Expo Go deve usare lo <strong>stesso account Expo</strong> di Expo CLI
+                  — verifica con <code>npx expo whoami</code> e accedi con <code>npx expo login</code>.
                 </p>
               </div>
             </div>

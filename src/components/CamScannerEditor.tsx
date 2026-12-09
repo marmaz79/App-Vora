@@ -47,6 +47,15 @@ export interface CropBox {
 
 export type { QuadCorners, Point };
 
+// Nessun ritaglio: usato come default finché il foglio non è stato riconosciuto,
+// così l'editor non mostra (e non salva) un ritaglio arbitrario del 2%.
+const FULL_FRAME_QUAD: QuadCorners = {
+  tl: { x: 0, y: 0 },
+  tr: { x: 1, y: 0 },
+  br: { x: 1, y: 1 },
+  bl: { x: 0, y: 1 },
+};
+
 interface CamScannerEditorProps {
   imageFile: File;
   pageIndex?: number;
@@ -174,23 +183,11 @@ export function calculatePresetQuad(
 
     case 'ai_auto':
       if (detectedCorners) return detectedCorners;
-      return {
-        tl: { x: 0.02, y: 0.02 },
-        tr: { x: 0.98, y: 0.02 },
-        br: { x: 0.98, y: 0.98 },
-        bl: { x: 0.02, y: 0.98 },
-      };
+      return FULL_FRAME_QUAD;
 
     case 'manual':
     default:
-      return (
-        detectedCorners || {
-          tl: { x: 0.02, y: 0.02 },
-          tr: { x: 0.98, y: 0.02 },
-          br: { x: 0.98, y: 0.98 },
-          bl: { x: 0.02, y: 0.98 },
-        }
-      );
+      return detectedCorners || FULL_FRAME_QUAD;
   }
 }
 
@@ -219,14 +216,7 @@ export const CamScannerEditor: React.FC<CamScannerEditorProps> = ({
   const [selectedPreset, setSelectedPreset] = useState<AutoCropOption>(initialCorners ? 'manual' : 'ai_auto');
 
   // I 4 vertici del quadrilatero prospettico
-  const [corners, setCorners] = useState<QuadCorners>(
-    initialCorners ?? {
-      tl: { x: 0.02, y: 0.02 },
-      tr: { x: 0.98, y: 0.02 },
-      br: { x: 0.98, y: 0.98 },
-      bl: { x: 0.02, y: 0.98 },
-    }
-  );
+  const [corners, setCorners] = useState<QuadCorners>(initialCorners ?? FULL_FRAME_QUAD);
   const [detectedCorners, setDetectedCorners] = useState<QuadCorners | null>(initialCorners ?? null);
 
   const [isProcessing, setIsProcessing] = useState<boolean>(false);
@@ -339,12 +329,7 @@ export const CamScannerEditor: React.FC<CamScannerEditorProps> = ({
    */
   const runOpenCvDetection = useCallback(async (currentRot?: number): Promise<QuadCorners> => {
     const img = imgRef.current;
-    const fallback: QuadCorners = {
-      tl: { x: 0.02, y: 0.02 },
-      tr: { x: 0.98, y: 0.02 },
-      br: { x: 0.98, y: 0.98 },
-      bl: { x: 0.02, y: 0.98 },
-    };
+    const fallback: QuadCorners = FULL_FRAME_QUAD;
     if (!img) return fallback;
 
     const rot = typeof currentRot === 'number' ? currentRot : rotationRef.current;

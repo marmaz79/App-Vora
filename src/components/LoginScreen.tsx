@@ -109,28 +109,11 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
     setIsLoading(true);
     setLoginError(null);
     try {
+      // La funzione restituisce l'utente Google reale oppure lancia un errore con la
+      // causa: nessun utente segnaposto, che faceva entrare con un account diverso
+      // da quello scelto su Google.
       const fbUser = await signInWithGoogleFirebase();
-      if (fbUser) {
-        onLoginSuccess(fbUser);
-        return;
-      }
-
-      const googleUser: User = {
-        user_id: `google-${Date.now()}`,
-        name: 'Mariano Mazoni',
-        email: initialEmail || 'marianomazoni@gmail.com',
-        picture: null,
-        auth_provider: 'google',
-        is2FaVerified: true,
-        booksReadCount: 3,
-        totalReadingMinutes: 45,
-        lastLogin: new Date().toISOString(),
-      };
-
-      try {
-        await syncUserProfile(googleUser);
-      } catch {}
-      onLoginSuccess(googleUser);
+      onLoginSuccess(fbUser);
     } catch (err: any) {
       console.warn('Google sign-in catch in UI:', err);
       if (

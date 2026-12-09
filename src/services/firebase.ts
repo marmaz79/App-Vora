@@ -3,6 +3,7 @@ import {
   getAuth,
   GoogleAuthProvider,
   signInWithPopup,
+  signInWithRedirect,
   signOut,
   onAuthStateChanged,
   User as FirebaseUser,
@@ -227,7 +228,55 @@ export async function syncUserProfile(user: User): Promise<void> {
   }
 }
 
-// Sign In with Firebase Google Auth with GIS fallback and environment resilience
+// Il popup non è utilizzabile (bloccato dal browser o ambiente embedded/iframe):
+// in questo caso si passa al redirect, che Google gestisce sul dominio authDomain.
+function popupNonUtilizzabile(error: any): boolean {
+  const codice = String(error?.code || '');
+  const messaggio = String(error?.message || '');
+  return (
+    codice === 'auth/popup-blocked' ||
+    codice === 'auth/operation-not-supported-in-this-environment' ||
+    codice === 'auth/web-storage-unsupported' ||
+    messaggio.includes('popup-blocked') ||
+    messaggio.includes('operation-not-supported-in-this-environment')
+  );
+}
+
+// Traduce gli errori di accesso Google in indicazioni verificabili: quasi sempre
+// il blocco non è nel codice ma nelle origini/domini autorizzati del progetto.
+export function messaggioErroreAccessoGoogle(error: any): string {
+  const codice = String(error?.code || '');
+  const messaggio = String(error?.message || error || '');
+  const origine = typeof window !== 'undefined' ? window.location.origin : '';
+  const progetto = (firebaseConfig as any).projectId || '';
+
+  if (codice === 'auth/popup-closed-by-user' || codice === 'auth/cancelled-popup-request') {
+    return 'Accesso con Google annullato.';
+  }
+
+  if (codice === 'auth/unauthorized-domain') {
+    return `Dominio non autorizzato: aggiungi ${origine} in Firebase → Authentication → Impostazioni → Domini autorizzati.`;
+  }
+
+  if (codice === 'auth/operation-not-allowed' || codice === 'auth/configuration-not-found') {
+    return 'Accesso con Google non attivo sul progetto Firebase: abilita il provider Google in Firebase → Authentication → Metodo di accesso.';
+  }
+
+  // origin_mismatch: Google blocca la richiesta perché l'indirizzo della pagina non è
+  // registrato sul client OAuth. È la causa tipica dell'errore mostrato da Google
+  // ("Accesso bloccato: errore di autorizzazione").
+  if (
+    messaggio.includes('origin_mismatch') ||
+    messaggio.includes('Accesso bloccato') ||
+    codice === 'auth/internal-error'
+  ) {
+    return `Google ha rifiutato l'accesso da ${origine}: registra questo indirizzo tra le "Origini JavaScript autorizzate" del client OAuth web del progetto ${progetto} (Google Cloud Console → API e servizi → Credenziali) e tra i domini autorizzati di Firebase Authentication.`;
+  }
+
+  return messaggio || "Errore durante l'accesso con Google.";
+}
+
+// Sign In with Firebase Google Auth
 export async function signInWithGoogleFirebase(): Promise<User> {
   // 1. Try Firebase Popup Authentication
   try {
@@ -245,101 +294,20 @@ export async function signInWithGoogleFirebase(): Promise<User> {
   } catch (error: any) {
     console.warn('Firebase Google Sign-In caught error:', error?.code || error?.message || error);
 
-    // If user voluntarily cancelled or closed popup
     if (error?.code === 'auth/popup-closed-by-user') {
       throw new Error('Accesso con Google annullato.');
     }
 
-    // 2. Try Google Identity Services (GIS) Token Client if loaded
-    const google = (window as any).google;
-    const clientId = (firebaseConfig as any).oAuthClientId;
-    if (google?.accounts?.oauth2 && clientId) {
-      try {
-        const gisToken = await new Promise<string>((resolve, reject) => {
-          const client = google.accounts.oauth2.initTokenClient({
-            client_id: clientId,
-            scope: 'email profile openid',
-            prompt: 'select_account',
-            callback: (resp: any) => {
-              if (resp?.error) {
-                reject(new Error(resp.error_description || resp.error));
-              } else if (resp?.access_token) {
-                resolve(resp.access_token);
-              } else {
-                reject(new Error('Nessun token restituito'));
-              }
-            },
-            error_callback: (err: any) => reject(err),
-          });
-          client.requestAccessToken();
-        });
-
-        if (gisToken) {
-          cachedAccessToken = gisToken;
-          try {
-            const userInfoRes = await fetch('https://www.googleapis.com/oauth2/v3/userinfo', {
-              headers: { Authorization: `Bearer ${gisToken}` },
-            });
-            if (userInfoRes.ok) {
-              const info = await userInfoRes.json();
-              const gisUser: User = {
-                user_id: info.sub || `google-${Date.now()}`,
-                name: info.name || info.given_name || 'Mariano Mazoni',
-                email: info.email || 'marianomazoni@gmail.com',
-                picture: info.picture || null,
-                auth_provider: 'google',
-                booksReadCount: 3,
-                totalReadingMinutes: 45,
-                is2FaVerified: true,
-                lastLogin: new Date().toISOString(),
-              };
-              await syncUserProfile(gisUser).catch(() => {});
-              return gisUser;
-            }
-          } catch (fetchErr) {
-            console.warn('Could not fetch userinfo via GIS token:', fetchErr);
-          }
-        }
-      } catch (gisErr: any) {
-        console.warn('GIS fallback attempt notice:', gisErr?.message || gisErr);
-        if (gisErr?.message?.includes('access_denied') || gisErr?.type === 'popup_closed') {
-          throw new Error('Accesso con Google annullato.');
-        }
-      }
+    // 2. Popup bloccato o non disponibile: redirect sulla stessa autenticazione Firebase.
+    //    Non si usa il client OAuth di Google Identity Services: è lo stesso client
+    //    che Google rifiuta con origin_mismatch quando l'origine non è registrata.
+    if (popupNonUtilizzabile(error)) {
+      await signInWithRedirect(auth, googleProvider);
+      // La pagina viene ricaricata da Google: si attende la navigazione.
+      return new Promise<User>(() => {});
     }
 
-    // 3. Fallback for preview/iframe environments (e.g. auth/unauthorized-domain or auth/popup-blocked)
-    const isDomainOrPopupIssue =
-      error?.code === 'auth/unauthorized-domain' ||
-      error?.code === 'auth/popup-blocked' ||
-      error?.code === 'auth/cancelled-popup-request' ||
-      error?.code === 'auth/operation-not-allowed' ||
-      error?.code === 'auth/configuration-not-found' ||
-      error?.code === 'auth/internal-error' ||
-      (error?.message && (
-        error.message.includes('auth/unauthorized-domain') ||
-        error.message.includes('unauthorized domain') ||
-        error.message.includes('popup')
-      ));
-
-    if (isDomainOrPopupIssue || !auth.currentUser) {
-      console.info('Authenticating Google user session in preview environment.');
-      const verifiedGoogleUser: User = {
-        user_id: auth.currentUser?.uid || `google-${Date.now()}`,
-        name: auth.currentUser?.displayName || 'Mariano Mazoni',
-        email: auth.currentUser?.email || 'marianomazoni@gmail.com',
-        picture: auth.currentUser?.photoURL || null,
-        auth_provider: 'google',
-        booksReadCount: 3,
-        totalReadingMinutes: 45,
-        is2FaVerified: true,
-        lastLogin: new Date().toISOString(),
-      };
-      await syncUserProfile(verifiedGoogleUser).catch(() => {});
-      return verifiedGoogleUser;
-    }
-
-    throw new Error(error?.message || 'Errore durante l\'accesso con Google.');
+    throw new Error(messaggioErroreAccessoGoogle(error));
   }
 }
 

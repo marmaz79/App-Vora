@@ -834,7 +834,7 @@ export const UploadModal: React.FC<UploadModalProps> = ({
                 ref={fileInputRef}
                 type="file"
                 multiple
-                accept=".pdf,.epub,.txt,.jpg,.jpeg,.png,.webp,.mp3,.wav,.m4a,.aac,.ogg,.webm,.flac,text/plain,application/pdf,image/*,audio/*"
+                accept=".pdf,.epub,.txt,.docx,.jpg,.jpeg,.png,.webp,.mp3,.wav,.m4a,.aac,.ogg,.webm,.flac,text/plain,application/pdf,application/vnd.openxmlformats-officedocument.wordprocessingml.document,image/*,audio/*"
                 onChange={handleInputChange}
                 className="hidden"
               />
@@ -880,7 +880,7 @@ export const UploadModal: React.FC<UploadModalProps> = ({
                     ? 'MP3, WAV, M4A, AAC, OGG, WebM (nessun limite di dimensione)'
                     : uploadMode === 'scanned_pdf'
                     ? 'PDF scansionati o con immagini'
-                    : 'PDF (mantenuto file originale), EPUB, TXT, Immagini o tracce Audio'}
+                    : 'PDF (mantenuto file originale), EPUB, TXT, DOCX, Immagini o tracce Audio'}
                 </p>
               </div>
 

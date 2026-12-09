@@ -216,90 +216,213 @@ class OpenCvService {
   }
 
   /**
-   * Fast JS fallback edge & document detector (<15ms, non-blocking)
-   * Finds the document quad using contrast gradients or high-contrast bounding box
+   * Quadrilatero a tutta immagine: nessun ritaglio.
+   * È il risultato sicuro quando il rilevamento non è affidabile: meglio
+   * non ritagliare che tagliare il documento (e quindi il testo ai margini).
+   */
+  public fullFrameCorners(): QuadCorners {
+    return {
+      tl: { x: 0, y: 0 },
+      tr: { x: 1, y: 0 },
+      br: { x: 1, y: 1 },
+      bl: { x: 0, y: 1 },
+    };
+  }
+
+  /**
+   * Valida un quadrilatero normalizzato: restituisce i vertici ripuliti oppure
+   * null quando la forma è inaffidabile (lati collassati, area troppo piccola
+   * o più grande dell'immagine). Serve a impedire ritagli che tagliano il foglio.
+   */
+  public sanitizeQuad(corners?: QuadCorners | null): QuadCorners | null {
+    if (!corners) return null;
+
+    const clamp = (v: number) => (Number.isFinite(v) ? Math.max(0, Math.min(1, v)) : 0);
+    const tl = { x: clamp(corners.tl?.x), y: clamp(corners.tl?.y) };
+    const tr = { x: clamp(corners.tr?.x), y: clamp(corners.tr?.y) };
+    const br = { x: clamp(corners.br?.x), y: clamp(corners.br?.y) };
+    const bl = { x: clamp(corners.bl?.x), y: clamp(corners.bl?.y) };
+
+    const dist = (a: Point, b: Point) => Math.hypot(b.x - a.x, b.y - a.y);
+    const sides = [dist(tl, tr), dist(tr, br), dist(br, bl), dist(bl, tl)];
+    if (sides.some((s) => s < 0.15)) return null;
+
+    const pts = [tl, tr, br, bl];
+    let area = 0;
+    for (let i = 0; i < 4; i++) {
+      const p = pts[i];
+      const q = pts[(i + 1) % 4];
+      area += p.x * q.y - q.x * p.y;
+    }
+    area = Math.abs(area / 2);
+    if (area < 0.12 || area > 1.001) return null;
+
+    return { tl, tr, br, bl };
+  }
+
+  /**
+   * Rilevatore di ripiego (solo JS) usato quando OpenCV.js non è ancora pronto.
+   * Isola la regione "carta" più estesa con una soglia LOCALE (compensa ombre e
+   * luce non uniforme), quindi ne restituisce il riquadro con un piccolo margine
+   * verso l'esterno. Se il foglio non viene riconosciuto con sicurezza restituisce
+   * l'intera immagine, così un rilevamento incerto non taglia mai il documento.
    */
   public detectDocumentCornersFallback(
     canvas: HTMLCanvasElement,
     targetW?: number,
     targetH?: number
   ): QuadCorners {
+    const frame = this.fullFrameCorners();
     const w = targetW || canvas.width;
     const h = targetH || canvas.height;
-    const defaultCorners: QuadCorners = {
-      tl: { x: 0.03, y: 0.03 },
-      tr: { x: 0.97, y: 0.03 },
-      br: { x: 0.97, y: 0.97 },
-      bl: { x: 0.03, y: 0.97 },
-    };
 
-    if (!w || !h) return defaultCorners;
+    if (!w || !h) return frame;
 
     try {
-      const ctx = canvas.getContext('2d', { willReadFrequently: true });
-      if (!ctx) return defaultCorners;
-
-      // Sample a small 120x160 grid to be ultra-fast (under 5ms)
-      const sampleW = 120;
-      const sampleH = Math.round((h / w) * sampleW);
+      // Griglia molto piccola: il rilevamento deve restare istantaneo
+      const sampleW = 160;
+      const sampleH = Math.max(40, Math.round((h / w) * sampleW));
       const off = document.createElement('canvas');
       off.width = sampleW;
       off.height = sampleH;
-      const octx = off.getContext('2d');
-      if (!octx) return defaultCorners;
+      const octx = off.getContext('2d', { willReadFrequently: true });
+      if (!octx) return frame;
 
       octx.drawImage(canvas, 0, 0, sampleW, sampleH);
-      const imgData = octx.getImageData(0, 0, sampleW, sampleH);
-      const d = imgData.data;
+      const data = octx.getImageData(0, 0, sampleW, sampleH).data;
+      const total = sampleW * sampleH;
+      const stride = sampleW + 1;
 
-      // Find average luminance and threshold
-      let sumLum = 0;
-      const lums = new Uint8Array(sampleW * sampleH);
-      for (let i = 0, j = 0; i < d.length; i += 4, j++) {
-        const lum = Math.round(0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2]);
-        lums[j] = lum;
-        sumLum += lum;
+      // Luminanza + immagine integrale per la luminosità media locale (ombra)
+      const lum = new Float32Array(total);
+      const integral = new Float64Array(stride * (sampleH + 1));
+      for (let y = 0; y < sampleH; y++) {
+        let rowSum = 0;
+        for (let x = 0; x < sampleW; x++) {
+          const i = (y * sampleW + x) * 4;
+          const l = 0.299 * data[i] + 0.587 * data[i + 1] + 0.114 * data[i + 2];
+          lum[y * sampleW + x] = l;
+          rowSum += l;
+          integral[(y + 1) * stride + (x + 1)] = integral[y * stride + (x + 1)] + rowSum;
+        }
       }
-      const avgLum = sumLum / (sampleW * sampleH);
 
-      // Check for bright area (paper/document on table/carpet)
-      let minX = sampleW;
-      let maxX = 0;
-      let minY = sampleH;
-      let maxY = 0;
-      let docPixelCount = 0;
+      const boxMean = (x0: number, y0: number, x1: number, y1: number): number => {
+        const a = Math.max(0, x0);
+        const b = Math.max(0, y0);
+        const c = Math.min(sampleW, x1);
+        const d = Math.min(sampleH, y1);
+        if (c <= a || d <= b) return 0;
+        const sum =
+          integral[d * stride + c] -
+          integral[b * stride + c] -
+          integral[d * stride + a] +
+          integral[b * stride + a];
+        return sum / ((c - a) * (d - b));
+      };
 
-      const paperThresh = Math.max(115, avgLum * 1.06);
-      for (let y = 2; y < sampleH - 2; y++) {
-        const rowOff = y * sampleW;
-        for (let x = 2; x < sampleW - 2; x++) {
-          const lum = lums[rowOff + x];
-          if (lum > paperThresh) {
-            docPixelCount++;
-            if (x < minX) minX = x;
-            if (x > maxX) maxX = x;
-            if (y < minY) minY = y;
-            if (y > maxY) maxY = y;
+      const radius = Math.max(5, Math.round(Math.min(sampleW, sampleH) / 9));
+      const mask = new Uint8Array(total);
+      let paperPixels = 0;
+
+      for (let y = 0; y < sampleH; y++) {
+        for (let x = 0; x < sampleW; x++) {
+          const idx = y * sampleW + x;
+          const localBg = boxMean(x - radius, y - radius, x + radius + 1, y + radius + 1);
+          // Soglia relativa al fondo locale: il foglio resta "carta" anche in ombra,
+          // mentre un tavolo chiaro (vicino al bianco del foglio) non viene incluso.
+          const isPaper = lum[idx] > 55 && lum[idx] >= Math.max(70, localBg * 0.82);
+          if (isPaper) {
+            mask[idx] = 1;
+            paperPixels++;
           }
         }
       }
 
-      // If detected area is between 15% and 92% of the frame
-      const areaRatio = ((maxX - minX) * (maxY - minY)) / (sampleW * sampleH);
-      if (docPixelCount > (sampleW * sampleH) * 0.10 && areaRatio >= 0.15 && areaRatio <= 0.95) {
-        const clamp = (v: number) => Math.max(0.015, Math.min(0.985, Number(v.toFixed(3))));
-        return {
-          tl: { x: clamp(minX / sampleW), y: clamp(minY / sampleH) },
-          tr: { x: clamp(maxX / sampleW), y: clamp(minY / sampleH) },
-          br: { x: clamp(maxX / sampleW), y: clamp(maxY / sampleH) },
-          bl: { x: clamp(minX / sampleW), y: clamp(maxY / sampleH) },
-        };
+      if (paperPixels < total * 0.12) return frame;
+
+      // Componente connessa più estesa della maschera (4-vicinato)
+      const visited = new Uint8Array(total);
+      const stack = new Int32Array(total);
+      let bestSize = 0;
+      let bestMinX = 0;
+      let bestMaxX = 0;
+      let bestMinY = 0;
+      let bestMaxY = 0;
+
+      for (let start = 0; start < total; start++) {
+        if (!mask[start] || visited[start]) continue;
+        let sp = 0;
+        stack[sp++] = start;
+        visited[start] = 1;
+        let size = 0;
+        let minX = sampleW;
+        let maxX = -1;
+        let minY = sampleH;
+        let maxY = -1;
+
+        while (sp > 0) {
+          const idx = stack[--sp];
+          const x = idx % sampleW;
+          const y = (idx - x) / sampleW;
+          size++;
+          if (x < minX) minX = x;
+          if (x > maxX) maxX = x;
+          if (y < minY) minY = y;
+          if (y > maxY) maxY = y;
+
+          if (x > 0 && mask[idx - 1] && !visited[idx - 1]) {
+            visited[idx - 1] = 1;
+            stack[sp++] = idx - 1;
+          }
+          if (x < sampleW - 1 && mask[idx + 1] && !visited[idx + 1]) {
+            visited[idx + 1] = 1;
+            stack[sp++] = idx + 1;
+          }
+          if (y > 0 && mask[idx - sampleW] && !visited[idx - sampleW]) {
+            visited[idx - sampleW] = 1;
+            stack[sp++] = idx - sampleW;
+          }
+          if (y < sampleH - 1 && mask[idx + sampleW] && !visited[idx + sampleW]) {
+            visited[idx + sampleW] = 1;
+            stack[sp++] = idx + sampleW;
+          }
+        }
+
+        if (size > bestSize) {
+          bestSize = size;
+          bestMinX = minX;
+          bestMaxX = maxX;
+          bestMinY = minY;
+          bestMaxY = maxY;
+        }
       }
+
+      if (bestSize < total * 0.12) return frame;
+
+      // Margine verso l'esterno: non si perde il bordo del foglio
+      const pad = 0.012;
+      const clamp = (v: number) => Math.max(0, Math.min(1, Number(v.toFixed(4))));
+      const x0 = clamp(bestMinX / sampleW - pad);
+      const y0 = clamp(bestMinY / sampleH - pad);
+      const x1 = clamp((bestMaxX + 1) / sampleW + pad);
+      const y1 = clamp((bestMaxY + 1) / sampleH + pad);
+
+      if (x1 - x0 < 0.25 || y1 - y0 < 0.25) return frame;
+      if (x1 - x0 > 0.985 && y1 - y0 > 0.985) return frame;
+
+      const quad: QuadCorners = {
+        tl: { x: x0, y: y0 },
+        tr: { x: x1, y: y0 },
+        br: { x: x1, y: y1 },
+        bl: { x: x0, y: y1 },
+      };
+
+      return this.sanitizeQuad(quad) ? quad : frame;
     } catch (e) {
       console.warn('Fallback detector error:', e);
+      return frame;
     }
-
-    return defaultCorners;
   }
 
   /**
@@ -374,12 +497,7 @@ class OpenCvService {
   public async detectDocumentCorners(
     source: HTMLCanvasElement | HTMLImageElement
   ): Promise<QuadCorners> {
-    const fullFallback: QuadCorners = {
-      tl: { x: 0.02, y: 0.02 },
-      tr: { x: 0.98, y: 0.02 },
-      br: { x: 0.98, y: 0.98 },
-      bl: { x: 0.02, y: 0.98 },
-    };
+    const fullFallback: QuadCorners = this.fullFrameCorners();
 
     const srcW = 'naturalWidth' in source ? source.naturalWidth : source.width;
     const srcH = 'naturalHeight' in source ? source.naturalHeight : source.height;
@@ -400,15 +518,21 @@ class OpenCvService {
 
     ctx.drawImage(source, 0, 0, targetW, targetH);
 
-    // Assicurati che OpenCV sia caricato, ma con timeout brevissimo per non bloccare mai la UI
+    // Il rilevamento con OpenCV (contorni reali) è molto più preciso del ripiego JS:
+    // se il caricamento è in corso vale la pena attendere (il primo documento paga
+    // l'attesa, i successivi sono immediati). Se OpenCV ha già fallito, si usa subito
+    // il rilevatore di ripiego per non bloccare l'utente.
     if (!this.isReady()) {
+      if (this.getStatus() === 'error') {
+        return this.detectDocumentCornersFallback(smallCanvas, targetW, targetH);
+      }
       try {
         await Promise.race([
           this.loadOpenCv(),
-          new Promise((_, reject) => setTimeout(() => reject(new Error('CV wait timeout')), 1000)),
+          new Promise((_, reject) => setTimeout(() => reject(new Error('CV wait timeout')), 6000)),
         ]);
       } catch {
-        // Fallback istantaneo non bloccante
+        // OpenCV non disponibile in tempo: rilevamento di ripiego
         return this.detectDocumentCornersFallback(smallCanvas, targetW, targetH);
       }
     }
@@ -480,27 +604,17 @@ class OpenCvService {
           }
           approx.delete();
         }
+        cnt.delete();
       }
 
       if (detectedPoints && detectedPoints.length === 4) {
         const ordered = this.orderCorners(detectedPoints);
 
-        // Applica un lieve inset del 1.2% per eliminare eventuali sfondi residui del tavolo
-        const cx = (ordered.tl.x + ordered.tr.x + ordered.br.x + ordered.bl.x) / 4;
-        const cy = (ordered.tl.y + ordered.tr.y + ordered.br.y + ordered.bl.y) / 4;
-        const insetFactor = 0.012;
-
-        const insetPt = (p: Point): Point => ({
-          x: Math.max(0.005, Math.min(0.995, p.x + (cx - p.x) * insetFactor)),
-          y: Math.max(0.005, Math.min(0.995, p.y + (cy - p.y) * insetFactor)),
-        });
-
-        return {
-          tl: insetPt(ordered.tl),
-          tr: insetPt(ordered.tr),
-          br: insetPt(ordered.br),
-          bl: insetPt(ordered.bl),
-        };
+        // Nessun restringimento verso il centro: il vecchio inset dell'1.2%
+        // tagliava i bordi del foglio (e quindi il testo sui margini).
+        // Si restituisce il contorno rilevato, validato contro forme degeneri.
+        const safe = this.sanitizeQuad(ordered);
+        if (safe) return safe;
       }
 
       // Se non si trova un quadrilatero valido >= 20% area, usa l'intera immagine
@@ -550,6 +664,15 @@ class OpenCvService {
 
     let dstW = Math.round(Math.max(topW, botW));
     let dstH = Math.round(Math.max(leftH, rightH));
+
+    // Quadrilatero degenere (lati quasi nulli): nessun ritaglio, copia l'immagine
+    if (!Number.isFinite(dstW) || !Number.isFinite(dstH) || dstW < 40 || dstH < 40) {
+      const untouched = document.createElement('canvas');
+      untouched.width = w;
+      untouched.height = h;
+      untouched.getContext('2d')?.drawImage(srcCanvas, 0, 0);
+      return untouched;
+    }
 
     if (dstW > desiredMaxWidth || dstH > desiredMaxWidth) {
       if (dstW > dstH) {
@@ -1114,14 +1237,13 @@ class OpenCvService {
         corners = await this.detectDocumentCorners(workingCanvas);
       } catch (e) {
         console.warn('Fallback contorni documento:', e);
-        corners = {
-          tl: { x: 0.02, y: 0.02 },
-          tr: { x: 0.98, y: 0.02 },
-          br: { x: 0.98, y: 0.98 },
-          bl: { x: 0.02, y: 0.98 },
-        };
+        corners = this.fullFrameCorners();
       }
     }
+
+    // Un quadrilatero inaffidabile (es. degenere) non deve mai produrre un
+    // ritaglio che taglia il documento: in quel caso si mantiene tutta l'immagine.
+    corners = this.sanitizeQuad(corners) || this.fullFrameCorners();
 
     // Step 2: Correzione di prospettiva
     const warped = this.warpPerspective(workingCanvas, corners, maxLong);
@@ -1217,12 +1339,7 @@ class OpenCvService {
           originalFile: files[i],
           processedFile: files[i],
           processedUrl: rawUrl,
-          corners: {
-            tl: { x: 0.02, y: 0.02 },
-            tr: { x: 0.98, y: 0.02 },
-            br: { x: 0.98, y: 0.98 },
-            bl: { x: 0.02, y: 0.98 },
-          },
+          corners: this.fullFrameCorners(),
           rotation: 0,
           filter: 'magic_color',
           width: 1200,

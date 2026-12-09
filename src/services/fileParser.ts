@@ -3,6 +3,7 @@ import { tesseractOcr } from './tesseractOcr';
 import { pdfOcrService } from './pdfOcrService';
 import { audioTranscribeService } from './audioTranscribeService';
 import { pdfStorage } from './pdfStorage';
+import { docxService } from './docxService';
 
 export const fileParser = {
   // Convert File to Base64 data string
@@ -99,6 +100,34 @@ export const fileParser = {
         source: 'upload',
         pdfUrl,
       };
+    }
+
+    // Documenti Word (.docx): lettura interamente nel browser (ZIP OOXML), senza server
+    if (ext === 'docx') {
+      try {
+        const testo = await docxService.extractText(file, (msg) =>
+          onProgress?.({ status: 'reading', progress: 0.5, message: msg })
+        );
+        const clean = this.cleanCorruptedText(testo);
+        return {
+          title,
+          file_type: 'txt',
+          size: file.size,
+          pages: this.splitIntoPages(clean),
+          source: 'upload',
+          ocr_engine: 'Word (DOCX)',
+        };
+      } catch (docxErr: any) {
+        console.warn('Lettura DOCX nel browser non riuscita:', docxErr);
+        return {
+          title,
+          file_type: 'txt',
+          size: file.size,
+          pages: [docxErr?.message || `Documento Word: ${file.name}\n\nContenuto non leggibile.`],
+          source: 'upload',
+          ocr_engine: 'Word (DOCX)',
+        };
+      }
     }
 
     const file_type = ext === 'epub' ? 'epub' : 'txt';

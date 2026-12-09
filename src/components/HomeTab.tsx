@@ -6,6 +6,7 @@ import { ScanModal } from './ScanModal';
 import { GoogleDriveModal } from './GoogleDriveModal';
 import { PasteAudioModal } from './PasteAudioModal';
 import { VideoTranscribeModal } from './VideoTranscribeModal';
+import { DocumentConvertModal } from './DocumentConvertModal';
 import { fileParser } from '../services/fileParser';
 import {
   Upload,
@@ -21,6 +22,7 @@ import {
   Headphones,
   Compass,
   Video,
+  ArrowLeftRight,
 } from 'lucide-react';
 
 interface HomeTabProps {
@@ -58,6 +60,7 @@ export const HomeTab: React.FC<HomeTabProps> = ({
   const [isDriveOpen, setIsDriveOpen] = useState(false);
   const [isPasteAudioOpen, setIsPasteAudioOpen] = useState(false);
   const [isVideoTranscribeOpen, setIsVideoTranscribeOpen] = useState(false);
+  const [isConvertOpen, setIsConvertOpen] = useState(false);
   const [importStatus, setImportStatus] = useState<string | null>(null);
   const [importError, setImportError] = useState<string | null>(null);
 
@@ -463,6 +466,26 @@ export const HomeTab: React.FC<HomeTabProps> = ({
                   Account Cloud
                 </span>
               </button>
+
+              {/* Voce 8: Converti PDF ↔ DOCX */}
+              <button
+                type="button"
+                onClick={() => {
+                  setIsQuickActionsOpen(false);
+                  setIsConvertOpen(true);
+                }}
+                className="flex flex-col items-center justify-center p-3 rounded-2xl bg-[#FFF8E7] dark:bg-transparent hover:bg-[#E8F6F5] dark:hover:bg-white/10 border-2 border-[#2BA8A2] dark:border-white/40 dark:hover:border-white text-[#1E8C86] dark:text-white transition-all active:scale-95 group text-center shadow-card dark:shadow-none cursor-pointer"
+              >
+                <div className="w-12 h-12 rounded-xl bg-white dark:bg-transparent border border-[#2BA8A2] dark:border-white/40 text-[#1E8C86] dark:text-white flex items-center justify-center shadow-xs mb-2 group-hover:scale-105 transition-transform">
+                  <ArrowLeftRight size={22} strokeWidth={2.4} className="text-current" />
+                </div>
+                <span className="text-xs font-black leading-tight text-slate-900 dark:text-white">
+                  Converti documento
+                </span>
+                <span className="text-[10px] text-slate-500 dark:text-white/80 font-semibold mt-0.5">
+                  PDF ↔ DOCX
+                </span>
+              </button>
             </div>
           </div>
         </div>
@@ -479,6 +502,8 @@ export const HomeTab: React.FC<HomeTabProps> = ({
           setIsVideoTranscribeOpen(true);
         }}
       />
+
+      <DocumentConvertModal isOpen={isConvertOpen} onClose={() => setIsConvertOpen(false)} />
 
       <ScanModal
         isOpen={isScanOpen}
